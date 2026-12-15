@@ -168,9 +168,17 @@ chmod +x claude-auto-resume.sh
 
 ## How It Works
 
-1. **Detect Limits**: Execute `claude -p 'check'` command
-2. **Parse Output**: Look for `Claude AI usage limit reached|<timestamp>` format messages
+1. **Detect limits** with `claude -p check --output-format stream-json --verbose`. PowerShell reads JSON natively. Bash uses optional `jq` and runs a plain check when it is missing. Older CLIs that reject the flags fall back to text.
+   - Prefer a rejected five-hour window's `resetsAt` (Unix seconds). A warning, an active overage or a weekly rejection alone does not trigger automatic execution. If the event lacks a usable reset, read the error text from the same probe.
+2. **Parse Output**: Look for supported usage-limit messages, including:
+   - `Claude AI usage limit reached|<timestamp>`
+   - `5-hour limit reached ∙ resets 3am`
+   - `You've hit your limit · resets 4:20am (Europe/Warsaw)`
+   - `You've hit your session limit · resets 4:20am (Europe/Warsaw)`
+   - `You've hit your 5-hour limit · resets 12:10pm (America/Denver)`
 3. **Calculate Wait Time**: Calculate required wait time based on timestamp
+   - When a timezone is included, calculate the next reset in that timezone (including minutes). Without one, use the machine timezone. Unknown zones fail explicitly.
+   - On Windows, PowerShell 7 with ICU is recommended for general IANA timezone support. Windows PowerShell 5.1 has an explicit fallback for common zones, including New York, Kolkata/Calcutta, Warsaw and Paris.
 4. **Display Countdown**: Show real-time remaining wait time
 5. **Auto Resume**: Automatically execute either:
    - `claude --dangerously-skip-permissions -p "<custom-prompt>"` (new session, default)
@@ -189,6 +197,26 @@ chmod +x claude-auto-resume.sh
 - **-h, --help**: Show help message and usage examples
 - **-v, --version**: Show version information
 - **--check**: Show system check information
+
+## Diagnose a limit without resuming
+
+Run `./claude-auto-resume.sh --diagnose` or `.\claude-auto-resume.cmd --diagnose` on Windows in a trusted directory. Use the flag alone. It sends a real `check` prompt to Claude and may use quota. The probe requests no session persistence, disables built-in and MCP tools, and never passes the permission bypass flag. It does not wait for a reset, run your task, or post a report.
+
+The command prints a single JSON object. Review it before sharing. It contains versions, platform, CLI exit code, detection format, limit type, status, reset epoch in seconds and current local UTC offset (`timezone`). It excludes raw output, credentials, prompts and session IDs. `parseSuccess` means that the parser found a usable reset time. A normal, unrestricted account can therefore return `false`. The diagnostic command exits successfully when it prints the report, even if the underlying CLI failed. Check `exitCode` and `status` in the JSON.
+
+## Adapt to changed wording with your own error
+
+If your version uses unfamiliar wording, create `~/.config/claude-auto-resume/.env` (Windows `$HOME\.config\claude-auto-resume\.env`). Paste **one five-hour limit error from your own CLI** after `LIMIT_EXAMPLE=` as plain UTF-8, without surrounding quotes. This is an illustration only.
+
+```dotenv
+LIMIT_EXAMPLE=Your usage window is full · available at 8:11pm (Europe/Warsaw)
+```
+
+Run `./claude-auto-resume.sh --check-example` or `.\claude-auto-resume.cmd --check-example` to validate it offline. No Claude account, network or quota is needed. A successful check confirms the syntax and timezone only. On the next normal run the script matches the exact text before the time and uses the **live** clock and zone. For example, a later `05:30 (Asia/Calcutta)` replaces both values. A live diagnostic reports `detectedFormat` as `example` when this fallback is used.
+
+- Use a fixed prefix of at least eight characters followed by a single clock (`5am`, `5:30 PM`, `17:30`) and optionally `(Area/City)`. Without a zone the machine's local time applies. Only copy the error line. Omit terminal decorations, logs and secrets.
+- Structured five-hour resets take priority. This fallback requires CLI exit 1 and rejects waits over five hours. Never use weekly, billing, authentication or context errors. Dates, countdowns, multiple clocks and changing prefixes are unsupported. A pasted example cannot verify what the error means.
+- The file is read as data on each launch. The project directory's `.env` is ignored. A missing or invalid example leaves built-in detection available. Remove the line to disable the fallback.
 
 ## Session Types
 

@@ -1,0 +1,42 @@
+name: Offline regression tests
+
+on:
+  pull_request:
+    branches: [develop, master]
+  push:
+    branches: [develop, master]
+
+permissions:
+  contents: read
+
+jobs:
+  bash:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: /bin/bash --version
+      - run: jq --version
+      - run: make test
+        shell: bash
+  powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Test Windows PowerShell 5.1
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: .\test_message_formats.ps1
+      - name: Test PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: .\test_message_formats.ps1

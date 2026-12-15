@@ -46,10 +46,12 @@ chmod +x claude-auto-resume.sh
 - `claude-auto-resume -p "prompt"` - Start new session with custom prompt using flag
 - `claude-auto-resume -c "continue task"` - Continue previous conversation with custom prompt
 - `claude-auto-resume -c -p "prompt"` - Continue previous conversation with custom prompt using flag
+- `claude-auto-resume --check-example` - Validate a user-supplied LIMIT_EXAMPLE offline. Never source the file or use a project .env.
+- `claude-auto-resume --diagnose` - Run a real, tool-disabled check and print a redacted JSON report without waiting or resuming. Use mocks in tests.
 - `claude-auto-resume --help` - Show help and usage examples
 - `./claude-auto-resume.sh` - Execute the script locally
 - `chmod +x claude-auto-resume.sh` - Make the script executable
-- `make test` - Test script syntax
+- `make test` - Run syntax and offline regression tests
 
 ## Architecture
 
@@ -60,8 +62,8 @@ The project follows a single-file architecture:
 
 ### Core Logic Flow
 1. Parses command line arguments for custom prompt and session type (new vs continue)
-2. Runs `claude -p 'check'` command
-3. Parses output for usage limit messages with format: `Claude AI usage limit reached|<timestamp>`
+2. Requests stream-json with --verbose when jq or PowerShell is available. Prefer the rejected five_hour reset epoch, then parse supported CLI errors.
+3. Parses output for usage limit messages such as `Claude AI usage limit reached|<timestamp>`, `5-hour limit reached ∙ resets 3am`, `You've hit your limit · resets 4:20am (Europe/Warsaw)`, and `You've hit your session limit · resets 4:20am (Europe/Warsaw)`
 4. Calculates wait time from timestamp
 5. Displays countdown timer and waits
 6. Automatically runs either:
@@ -83,4 +85,4 @@ The script includes robust error handling for:
 
 ## Testing
 
-Manual testing is used as specified in the PRD. The script is designed to be deterministic and handles various output scenarios from the Claude CLI.
+Run `make test` for Bash syntax, fixed-clock parser tests and offline mock-CLI integration tests. Run `pwsh -NoProfile -File test_message_formats.ps1` (or Windows PowerShell 5.1 with `powershell -NoProfile -File test_message_formats.ps1`) for PowerShell parser and mocked main-path tests. The regression workflow runs Linux, macOS and both Windows PowerShell editions. Live Claude authentication and actual service behaviour still require manual testing.
