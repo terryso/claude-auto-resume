@@ -32,6 +32,11 @@ jobs:
         shell: [powershell, pwsh]
     steps:
       - uses: actions/checkout@v4
-      - name: Test parser on Windows
-        shell: ${{ matrix.shell }}
+      - name: Test Windows PowerShell 5.1
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: .\test_message_formats.ps1
+      - name: Test PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         run: .\test_message_formats.ps1
