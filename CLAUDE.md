@@ -46,6 +46,7 @@ chmod +x claude-auto-resume.sh
 - `claude-auto-resume -p "prompt"` - Start new session with custom prompt using flag
 - `claude-auto-resume -c "continue task"` - Continue previous conversation with custom prompt
 - `claude-auto-resume -c -p "prompt"` - Continue previous conversation with custom prompt using flag
+- `claude-auto-resume --check-example` - Validate a user-supplied LIMIT_EXAMPLE offline. Never source the file or use a project .env.
 - `claude-auto-resume --diagnose` - Run a real, tool-disabled check and print a redacted JSON report without waiting or resuming. Use mocks in tests.
 - `claude-auto-resume --help` - Show help and usage examples
 - `./claude-auto-resume.sh` - Execute the script locally

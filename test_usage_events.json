@@ -158,5 +158,31 @@
     "lines": [
       "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed_warning\",\"unifiedWindows\":{\"five_hour\":{\"status\":\"rejected\",\"resetsAt\":1796947200}},\"rateLimitType\":\"five_hour\",\"resetsAt\":1796947200}}"
     ]
+  },
+  {
+    "name": "warning overrides quoted session error",
+    "exit": 1,
+    "expected": 1,
+    "lines": [
+      "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed_warning\",\"rateLimitType\":\"five_hour\"}}",
+      "You've hit your session limit · resets 12am (UTC)"
+    ]
+  },
+  {
+    "name": "active overage overrides text",
+    "exit": 1,
+    "expected": 1,
+    "lines": [
+      "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"isUsingOverage\":true}}",
+      "You've hit your session limit · resets 12am (UTC)"
+    ]
+  },
+  {
+    "name": "weekly usage error cannot start a session",
+    "exit": 1,
+    "expected": 1,
+    "lines": [
+      "Weekly usage limit reached · resets 12am (UTC)"
+    ]
   }
 ]

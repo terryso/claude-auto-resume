@@ -196,6 +196,20 @@ chmod +x claude-auto-resume.sh
 
 命令输出一行 JSON。分享前请检查其中的版本、平台、CLI 退出码、识别格式、限额类型、状态、重置时间戳（Unix 秒）和当前系统的 UTC 偏移（`timezone`）。报告不包含原始输出、凭据、提示词或会话 ID。`parseSuccess` 表示是否解析到了可用的重置时间，未触发限额时也可能为 `false`。诊断生成报告后正常退出，底层 CLI 的运行结果请查看 JSON 中的 `exitCode` 和 `status`。
 
+## 用自己版本的报错适配新文案
+
+如果内置规则无法识别，请创建 `~/.config/claude-auto-resume/.env`，Windows 路径为 `$HOME\.config\claude-auto-resume\.env`。把**自己 CLI 返回的一行五小时会话限额提示**直接粘贴在 `LIMIT_EXAMPLE=` 后面，使用 UTF-8 保存，不加外层引号。下面仅演示写法。
+
+```dotenv
+LIMIT_EXAMPLE=Your usage window is full · available at 8:11pm (Europe/Warsaw)
+```
+
+运行 `./claude-auto-resume.sh --check-example`，Windows 用 `.\claude-auto-resume.cmd --check-example`。此检查完全离线，无需账号，不消耗额度。通过只表示格式和时区可以解析。下次正常启动时，脚本会精确匹配时间前的固定文字，使用**当次报错里的时间和时区**。例如实际报错改为 `05:30 (Asia/Calcutta)`，就按印度时间计算。实时诊断命中样例时，`detectedFormat` 为 `example`。
+
+- 时间前至少有 8 个固定字符，末尾只含一个时刻，如 `5am`、`5:30 PM`、`17:30`，可附带 `(地区/城市)`。没有时区时使用本机时区。只粘贴报错行，请去掉终端装饰、日志和敏感信息。
+- 结构化五小时重置时间优先。样例仅用于 CLI 退出码为 1 的报错，等待超过五小时会停止。请勿粘贴周限额、账单、鉴权或上下文错误。暂不支持日期、倒计时、多个时刻或前缀变化。样例无法验证报错含义。
+- 每次启动时按纯文本读取配置，默认忽略项目目录的 `.env`。缺少样例或样例无效时仍可用内置规则。删除这一行即可关闭自定义匹配。
+
 ## 会话类型
 
 ### 开始新会话（默认）

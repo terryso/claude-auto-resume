@@ -105,6 +105,8 @@ Write-Host 'PASS: native process output and argument boundaries'
 $callFile = [IO.Path]::GetTempFileName()
 try {
     $env:MOCK_CALLS = $callFile
+    $oldConfig = $env:CLAUDE_AUTO_RESUME_CONFIG
+    $env:CLAUDE_AUTO_RESUME_CONFIG = "$callFile.env"
     function Assert-Diagnostic {
         param([string]$Message, [string]$Format, [string]$Status, [bool]$Success)
         Clear-Content -LiteralPath $env:MOCK_CALLS
@@ -168,7 +170,35 @@ try {
         Write-Host $case.name
         Assert-Main ($case.lines -join "`n") $case.exit $case.expected 1796947198
     }
+    $live = 'Your usage window is full · available at 5:30am (Asia/Calcutta)'
+    $config = $env:CLAUDE_AUTO_RESUME_CONFIG
+    Set-Content -LiteralPath $config -Encoding UTF8 -Value @(
+        'OTHER=$(throw "Do not evaluate")',
+        'LIMIT_EXAMPLE=Your usage window is full · available at 8:11pm (Europe/Warsaw)'
+    )
+    $null = & $engine -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot/claude-auto-resume.ps1" --check-example
+    if ($LASTEXITCODE -ne 0) { throw 'Valid offline example rejected' }
+    Assert-Main $live 1 0 1796947198
+    Assert-Main $live 0 0 1796947198
+    Assert-Main "Other $live" 1 1 1796947198
+    Assert-Main 'Your usage window is full · available at 00:00 (UTC)' 1 0 1796947198
+    Assert-Main 'Your usage window is full · available at 17:30 (UTC)' 1 2 1796947198
+    Assert-Main 'Your usage window is full · available at 12am (Fake/Zone)' 1 2 1796947198
+    Assert-Main 'Your usage window is full · available at 3pm or 12am' 1 2 1796947198
+    Assert-Diagnostic $live example rejected $true
+    $weekly = '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"}}'
+    Assert-Diagnostic ($weekly + "`n" + $live) none rejected $false
+    Set-Content -LiteralPath $config -Encoding UTF8 -Value 'LIMIT_EXAMPLE=Window * $(throw "Do not evaluate") free at 17:30 (UTC)'
+    if (!(Read-LimitExample)) { throw 'Literal example rejected' }
+    Assert-Main 'Window any free at 12am (UTC)' 1 1 1796947198
+    foreach ($bad in @('Weekly limit resets 3am', 'Please try later', 'Full until 3pm or 4pm', 'Free again at 24:00', 'Free again at 8pm (Fake/Zone)')) {
+        Set-Content -LiteralPath $config -Encoding UTF8 -Value "LIMIT_EXAMPLE=$bad"
+        if (Read-LimitExample) { throw "Invalid example accepted: $bad" }
+    }
+    Assert-Main "You've hit your session limit · resets 12am (UTC)" 1 0 1796947198
 } finally {
+    Remove-Item -LiteralPath "$callFile.env" -Force -ErrorAction SilentlyContinue
+    $env:CLAUDE_AUTO_RESUME_CONFIG = $oldConfig
     Remove-Item -LiteralPath $callFile -Force
     Remove-Item Env:MOCK_CALLS, Env:MOCK_NOW, Env:MOCK_OUTPUT, Env:MOCK_RC -ErrorAction SilentlyContinue
 }

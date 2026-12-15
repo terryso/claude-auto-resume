@@ -204,6 +204,20 @@ Run `./claude-auto-resume.sh --diagnose` or `.\claude-auto-resume.cmd --diagnose
 
 The command prints a single JSON object. Review it before sharing. It contains versions, platform, CLI exit code, detection format, limit type, status, reset epoch in seconds and current local UTC offset (`timezone`). It excludes raw output, credentials, prompts and session IDs. `parseSuccess` means that the parser found a usable reset time. A normal, unrestricted account can therefore return `false`. The diagnostic command exits successfully when it prints the report, even if the underlying CLI failed. Check `exitCode` and `status` in the JSON.
 
+## Adapt to changed wording with your own error
+
+If your version uses unfamiliar wording, create `~/.config/claude-auto-resume/.env` (Windows `$HOME\.config\claude-auto-resume\.env`). Paste **one five-hour limit error from your own CLI** after `LIMIT_EXAMPLE=` as plain UTF-8, without surrounding quotes. This is an illustration only.
+
+```dotenv
+LIMIT_EXAMPLE=Your usage window is full · available at 8:11pm (Europe/Warsaw)
+```
+
+Run `./claude-auto-resume.sh --check-example` or `.\claude-auto-resume.cmd --check-example` to validate it offline. No Claude account, network or quota is needed. A successful check confirms the syntax and timezone only. On the next normal run the script matches the exact text before the time and uses the **live** clock and zone. For example, a later `05:30 (Asia/Calcutta)` replaces both values. A live diagnostic reports `detectedFormat` as `example` when this fallback is used.
+
+- Use a fixed prefix of at least eight characters followed by a single clock (`5am`, `5:30 PM`, `17:30`) and optionally `(Area/City)`. Without a zone the machine's local time applies. Only copy the error line. Omit terminal decorations, logs and secrets.
+- Structured five-hour resets take priority. This fallback requires CLI exit 1 and rejects waits over five hours. Never use weekly, billing, authentication or context errors. Dates, countdowns, multiple clocks and changing prefixes are unsupported. A pasted example cannot verify what the error means.
+- The file is read as data on each launch. The project directory's `.env` is ignored. A missing or invalid example leaves built-in detection available. Remove the line to disable the fallback.
+
 ## Session Types
 
 ### Start New Session (Default)

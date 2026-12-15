@@ -50,6 +50,7 @@ OPTIONS:
     -h, --help           Show this help
     -v, --version        Show version information
     --check              Show system check information
+    --check-example      Validate the local LIMIT_EXAMPLE offline and exit
     --diagnose           Probe Claude (may use quota), print redacted JSON and exit
     --test-mode SECONDS   [DEV] Simulate usage limit with specified wait time in seconds
 
@@ -201,8 +202,10 @@ function ConvertFrom-UsageCheck {
     }
   }
   if ($result.is_error -eq $false -and $result.subtype -eq 'success') { return '' }
+  if ($info.isUsingOverage -eq $true -or
+      ($info.rateLimitType -eq 'five_hour' -and $info.status -in @('allowed', 'allowed_warning'))) { return '' }
   if ($info.status -eq 'rejected') {
-    if ($info.isUsingOverage -eq $true -or $info.rateLimitType -match '^(seven_day|overage)') { return '' }
+    if ($info.rateLimitType -match '^(seven_day|overage)') { return '' }
     $five = $info.unifiedWindows.five_hour
     $candidates = @()
     if ($info.rateLimitType -eq 'five_hour') { $candidates += $info.resetsAt }
@@ -243,10 +246,59 @@ function Invoke-UsageCheck {
   return $res
 }
 
+# Parse only the clock and optional zone. Compare the rest of each line
+# literally. Never evaluate, interpolate or run the contents of the file.
+function Split-LimitExample {
+  param([string]$Line)
+  if ($Line -notmatch '^(.+[^0-9:])([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?(\s*\([A-Za-z0-9_+./-]+\))?\.?\s*$') { return }
+  $hour = [int]$Matches[2]
+  $minute = $Matches[3]
+  $period = $Matches[4]
+  $zone = $Matches[5]
+  if (!$period) {
+    if (!$minute -or $hour -ge 24) { return }
+    $period = if ($hour -ge 12) { 'pm' } else { 'am' }
+    $hour = ($hour + 11) % 12 + 1
+  }
+  if (!$minute) { $minute = '00' }
+  return @{ Prefix = $Matches[1]; Reset = "5-hour limit reached resets ${hour}:$minute$period$zone" }
+}
+
+function Read-LimitExample {
+  $file = $env:CLAUDE_AUTO_RESUME_CONFIG
+  if (!$file) { $file = Join-Path $HOME '.config/claude-auto-resume/.env' }
+  try {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return }
+    $lines = @(Get-Content -LiteralPath $file -Encoding UTF8 | Where-Object { $_.StartsWith('LIMIT_EXAMPLE=', [StringComparison]::Ordinal) })
+    if ($lines.Count -ne 1) { return }
+    $sample = Split-LimitExample -Line ($lines[0].Substring('LIMIT_EXAMPLE='.Length))
+    if (!$sample -or $sample.Prefix.Length -lt 8) { return }
+    if ($sample.Prefix -match 'week|daily|monthly|7.day|overage|context|token|auth|tomorrow| (in|on) +$|[0-9](:[0-9]|\s*(am|pm))|[0-9]{4}-[0-9]|\u6bcf\u5468|\u672c\u5468|\u6bcf\u6708|\u6bcf\u65e5|\u660e\u5929') { return }
+    $null = Extract-NewFormatTimestamp -ClaudeOutput $sample.Reset
+    return $sample.Prefix
+  } catch { return }
+}
+
+function Resolve-UsageMessage {
+  param([string]$ClaudeOutput, [int]$ExitCode)
+  if ($ExitCode -eq 1 -and $script:ExamplePrefix -and !$ClaudeOutput.StartsWith('Claude AI usage limit reached|')) {
+    foreach ($line in ($ClaudeOutput -split '\r?\n')) {
+      if (!$line.StartsWith($script:ExamplePrefix, [StringComparison]::Ordinal)) { continue }
+      $live = Split-LimitExample $line
+      if ($live -and $live.Prefix.Equals($script:ExamplePrefix, [StringComparison]::Ordinal)) {
+        return "example $($live.Reset)"
+      }
+      return 'example 5-hour limit reached resets invalid'
+    }
+  }
+  return Get-LimitMessage -ClaudeOutput $ClaudeOutput
+}
+
 function Get-LimitMessage {
   param([string]$ClaudeOutput)
   $pattern = '(?i)(Claude AI usage limit reached\||([0-9]+-hour|usage) limit reached.*resets|hit your ((session|5-hour) )?limit.*resets)'
   foreach ($line in ($ClaudeOutput -split '\r?\n')) {
+    if ($line -match 'weekly|monthly|daily|7.day|context limit') { continue }
     if ($line -match $pattern) { return $line }
   }
   return ''
@@ -330,6 +382,9 @@ function Extract-NewFormatTimestamp {
     if ($zone.IsInvalidTime($wall)) { throw "Nonexistent reset time in $($zone.Id): $wall" }
     $utc = [TimeZoneInfo]::ConvertTimeToUtc($wall, $zone)
   }
+  if ($ClaudeOutput.StartsWith('example 5-hour ') -and $utc -gt $Now.UtcDateTime.AddHours(5)) {
+    throw 'Example match exceeds the five-hour window.'
+  }
   return ([DateTimeOffset]$utc).ToUnixTimeSeconds()
 }
 
@@ -362,7 +417,7 @@ function Write-UsageDiagnostic {
     $report.status = 'probe_failed'
     $res = Invoke-UsageCheck -Diagnostic $report
     $report.exitCode = [int]$res.ExitCode
-    $message = Get-LimitMessage -ClaudeOutput $res.Output
+    $message = Resolve-UsageMessage -ClaudeOutput $res.Output -ExitCode $res.ExitCode
     if ($res.ExitCode -eq 124) {
       $report.status = 'timeout'
     } elseif ($message) {
@@ -371,7 +426,7 @@ function Write-UsageDiagnostic {
         if ($report.detectedFormat -ne 'structured') { $report.detectedFormat = 'legacy' }
         $report.resetsAt = Extract-OldFormatTimestamp -ClaudeOutput $message
       } else {
-        $report.detectedFormat = 'text'
+        $report.detectedFormat = if ($message.StartsWith('example 5-hour ')) { 'example' } else { 'text' }
         $report.resetsAt = Extract-NewFormatTimestamp -ClaudeOutput $message -Now ([DateTimeOffset]::FromUnixTimeSeconds((Get-CurrentEpoch)))
         if ($message -match 'session|5-hour') { $report.limitType = 'five_hour' }
       }
@@ -390,6 +445,15 @@ function Write-UsageDiagnostic {
 # Keep the production decision path callable for offline integration tests.
 function Invoke-Main {
 try {
+  $script:ExamplePrefix = Read-LimitExample
+  if ($args -contains '--check-example') {
+    if ($args.Count -ne 1 -or !$script:ExamplePrefix) {
+      Write-Host '[ERROR] Use --check-example alone with one valid LIMIT_EXAMPLE ending in a reset clock and optional (Area/City).'
+      exit 2
+    }
+    Write-Host 'LIMIT_EXAMPLE accepted offline. Only the live clock and timezone will be used.'
+    exit 0
+  }
   if ($args -contains '--diagnose') {
     if ($args.Count -ne 1) { Write-Host '[ERROR] Use --diagnose alone.'; exit 2 }
     Write-UsageDiagnostic
@@ -565,7 +629,7 @@ try {
     exit 5
   }
 
-  $LIMIT_MSG = Get-LimitMessage -ClaudeOutput $CLAUDE_OUTPUT
+  $LIMIT_MSG = Resolve-UsageMessage -ClaudeOutput $CLAUDE_OUTPUT -ExitCode $RET_CODE
 
   if ($TEST_MODE) {
     Write-Host "[TEST MODE] Simulating usage limit with ${TEST_WAIT_SECONDS} seconds wait time..."

@@ -42,6 +42,7 @@ done
 # E2E: fake only the dependencies, not production control flow. Virtual clock
 # advances on sleep, so waiting and the post-reset 10s grace need no real delay.
 mock_dir=$(mktemp -d)
+export CLAUDE_AUTO_RESUME_CONFIG="$mock_dir/.env"
 trap 'rm -rf "$mock_dir"' EXIT
 export REAL_DATE="$(command -v date)" REAL_SLEEP="$(command -v sleep)"
 export MOCK_CLOCK="$mock_dir/clock" MOCK_CALLS="$mock_dir/calls"
@@ -188,6 +189,37 @@ if PATH="$mock_dir:$PATH" "$DIR/claude-auto-resume.sh" -e 'echo SENSITIVE' --dia
     fail 'diagnose accepted other options'
 fi
 [ ! -s "$MOCK_CALLS" ] || fail 'mixed mode started Claude'
+# The example is data only. Ignore unrelated keys, support CRLF and never
+# reuse the example time or timezone for a different live response.
+: > "$MOCK_CALLS"
+printf '%s\r\n' 'OTHER=$(touch "$MOCK_CALLS.bad")' \
+  'LIMIT_EXAMPLE=Your usage window is full · available at 8:11pm (Europe/Warsaw)' > "$CLAUDE_AUTO_RESUME_CONFIG"
+PATH="$mock_dir:$PATH" "$DIR/claude-auto-resume.sh" --check-example || fail 'valid example'
+[ ! -s "$MOCK_CALLS" ] && [ ! -e "$MOCK_CALLS.bad" ] || fail 'offline example ran a command'
+live='Your usage window is full · available at 5:30am (Asia/Calcutta)'
+run_case 'example uses live clock and zone' "$live" 1 stderr 0 'resume|--dangerously-skip-permissions|-p|test' 1796947198 test
+run_case 'successful plain text cannot trigger sample' "$live" 0 stdout 0 '' 1796947198 test
+run_case 'changed prefix' "Other $live" 1 stdout 1 '' 1796947198 test
+run_case 'example too far ahead' 'Your usage window is full · available at 17:30 (UTC)' 1 stdout 2 '' 1796947198 test
+run_case 'example has invalid live zone' 'Your usage window is full · available at 12am (Fake/Zone)' 1 stdout 2 '' 1796947198 test
+run_case 'example rejects ambiguous live clock' 'Your usage window is full · available at 3pm or 12am' 1 stdout 2 '' 1796947198 test
+PATH="$mock_dir/plain" EXPECT_PLAIN=1 run_case 'example 24-hour clock without jq' \
+  'Your usage window is full · available at 00:00 (UTC)' 1 stdout 0 'resume|--dangerously-skip-permissions|-p|test' 1796947198 test
+if command -v jq >/dev/null 2>&1; then
+    check_diagnostic "$live" '.detectedFormat == "example" and .resetsAt == 1796947200 and .parseSuccess'
+    check_diagnostic "$(printf '%s\n%s' '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"}}' "$live")" \
+        '.limitType == "seven_day" and .parseSuccess == false'
+fi
+printf '%s\n' 'LIMIT_EXAMPLE=Window * $(touch "$MOCK_CALLS.bad") free at 17:30 (UTC)' > "$CLAUDE_AUTO_RESUME_CONFIG"
+"$DIR/claude-auto-resume.sh" --check-example || fail 'literal text'
+[ ! -e "$MOCK_CALLS.bad" ] || fail 'executed example'
+run_case 'example treats glob literally' 'Window any free at 12am (UTC)' 1 stdout 1 '' 1796947198 test
+for bad in 'Weekly limit resets 3am' 'Please try later' 'Full until 3pm or 4pm' 'Free again at 24:00' 'Free again at 8pm (Fake/Zone)'; do
+    printf 'LIMIT_EXAMPLE=%s\n' "$bad" > "$CLAUDE_AUTO_RESUME_CONFIG"
+    if "$DIR/claude-auto-resume.sh" --check-example >/dev/null 2>&1; then fail "accepted $bad"; fi
+done
+run_case 'invalid example leaves default detection intact' "You've hit your session limit · resets 12am (UTC)" 1 stdout 0 'resume|--dangerously-skip-permissions|-p|test' 1796947198 test
+
 
 # Exercise the production BSD watchdog branch even on Linux.
 (

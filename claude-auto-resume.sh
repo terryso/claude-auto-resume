@@ -178,7 +178,9 @@ decode_usage_check() {
         "none \($status) \($kind)" as $header |
         ([$result | error_text] + [$rows[].plain // empty] | join("\n")) as $fallback |
         if $result.is_error == false and $result.subtype == "success" then $header
-        elif $info.status == "rejected" and ($info.isUsingOverage != true) and
+        elif $info.isUsingOverage == true or
+             ($info.rateLimitType == "five_hour" and ($status == "allowed" or $status == "allowed_warning")) then $header
+        elif $info.status == "rejected" and
             ($info.rateLimitType == "five_hour" or
              ($info.rateLimitType == null and $five.status == "rejected")) then
             ([($info | select(.rateLimitType == "five_hour") | .resetsAt),
@@ -219,8 +221,66 @@ run_usage_check() {
 # Return only the first recognized line, ignoring unrelated CLI diagnostics.
 detect_limit_message() {
     local matches
-    matches=$(printf '%s\n' "$1" | grep -iE '(Claude AI usage limit reached\||([0-9]+-hour|usage) limit reached.*resets|hit your ((session|5-hour) )?limit.*resets)') || return 1
+    matches=$(printf '%s\n' "$1" | grep -Eiv 'weekly|monthly|daily|7.day|context limit' | grep -iE '(Claude AI usage limit reached\||([0-9]+-hour|usage) limit reached.*resets|hit your ((session|5-hour) )?limit.*resets)') || return 1
     printf '%s\n' "${matches%%$'\n'*}"
+}
+
+# Parse a single clock at the end of a line. The user's text never becomes
+# a regex, a shell command, or the source of the actual wait time.
+split_example() {
+    local pattern='^(.+[^0-9:])([0-9]{1,2})(:([0-9]{2}))?[[:space:]]*([aApP][mM])?([[:space:]]*\([A-Za-z0-9_+./-]+\))?[.]?[[:space:]]*$'
+    local hour minute period zone
+    [[ "$1" =~ $pattern ]] || return 1
+    MATCH_PREFIX="${BASH_REMATCH[1]}"
+    hour=$((10#${BASH_REMATCH[2]}))
+    minute="${BASH_REMATCH[4]:-}"
+    period="${BASH_REMATCH[5]:-}"
+    zone="${BASH_REMATCH[6]:-}"
+    if [ -z "$period" ]; then
+        [ -n "$minute" ] && [ "$hour" -lt 24 ] || return 1
+        period=am
+        if [ "$hour" -ge 12 ]; then period=pm; fi
+        hour=$(((hour + 11) % 12 + 1))
+    fi
+    MATCH_RESET="5-hour limit reached resets $hour:${minute:-00}$period$zone"
+}
+
+load_example() {
+    local file="${CLAUDE_AUTO_RESUME_CONFIG:-$HOME/.config/claude-auto-resume/.env}"
+    local line sample="" found=false MATCH_PREFIX MATCH_RESET
+    EXAMPLE_PREFIX=""
+    [ -f "$file" ] && [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#$'\xef\xbb\xbf'}"
+        [[ "$line" == LIMIT_EXAMPLE=* ]] || continue
+        [ "$found" = false ] || return 1
+        found=true
+        sample="${line#LIMIT_EXAMPLE=}"
+        sample="${sample%$'\r'}"
+    done < "$file"
+    split_example "$sample" || return 1
+    [ "${#MATCH_PREFIX}" -ge 8 ] || return 1
+    if printf '%s\n' "$MATCH_PREFIX" | grep -Eiq 'week|daily|monthly|7.day|overage|context|token|auth|tomorrow| (in|on) +$|[0-9](:[0-9]|[[:space:]]*(am|pm))|[0-9]{4}-[0-9]|每周|本周|每月|每日|明天'; then
+        return 1
+    fi
+    parse_limit_message "$MATCH_RESET" >/dev/null 2>&1 || return 1
+    EXAMPLE_PREFIX="$MATCH_PREFIX"
+}
+
+resolve_usage_message() {
+    local line MATCH_PREFIX MATCH_RESET
+    if [ "$2" -eq 1 ] && [ -n "$EXAMPLE_PREFIX" ] && [[ "$1" != "Claude AI usage limit reached|"* ]]; then
+        while IFS= read -r line; do
+            [[ "$line" == "$EXAMPLE_PREFIX"* ]] || continue
+            if split_example "$line" && [ "$MATCH_PREFIX" = "$EXAMPLE_PREFIX" ]; then
+                printf 'example %s\n' "$MATCH_RESET"
+            else
+                printf 'example 5-hour limit reached resets invalid\n'
+            fi
+            return 0
+        done <<< "$1"
+    fi
+    detect_limit_message "$1"
 }
 
 # Convert a local wall-clock time to epoch seconds in the selected TZ.
@@ -319,6 +379,10 @@ parse_limit_message() (
             return 2
         }
     fi
+    if [[ "$message" == "example 5-hour "* ]] && [ "$resume_timestamp" -gt "$((now_timestamp + 18000))" ]; then
+        echo "[ERROR] Example match exceeds the five-hour window." >&2
+        return 2
+    fi
     printf '%s\n' "$resume_timestamp"
 )
 
@@ -391,10 +455,10 @@ diagnose_usage() {
             kind=$CHECK_KIND
             if [ "$code" -eq 124 ]; then
                 status=timeout
-            elif msg=$(detect_limit_message "$CLAUDE_OUTPUT"); then
+            elif msg=$(resolve_usage_message "$CLAUDE_OUTPUT" "$RET_CODE"); then
                 if [ "$format" != structured ]; then
                     format=text
-                    case "$msg" in *"Claude AI usage limit reached|"*) format=legacy;; esac
+                    case "$msg" in "example 5-hour "*) format=example;; *"Claude AI usage limit reached|"*) format=legacy;; esac
                 fi
                 if ts=$(parse_limit_message "$msg"); then
                     ok=true
@@ -434,6 +498,7 @@ OPTIONS:
     -h, --help           Show this help
     -v, --version        Show version information
     --check              Show system check information
+    --check-example      Validate the local LIMIT_EXAMPLE offline and exit
     --diagnose           Probe Claude (may use quota), print redacted JSON and exit
     --test-mode SECONDS   [DEV] Simulate usage limit with specified wait time in seconds
     --test-new-format     [DEV] Use with --test-mode to simulate new format messages
@@ -457,8 +522,18 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
 
+load_example || EXAMPLE_PREFIX=""
+
 # Diagnostics are mutually exclusive with every execution mode.
 for option in "$@"; do
+    if [ "$option" = --check-example ]; then
+        if [ "$#" -ne 1 ] || [ -z "$EXAMPLE_PREFIX" ]; then
+            echo "[ERROR] Use --check-example alone with one valid LIMIT_EXAMPLE ending in a reset clock and optional (Area/City)." >&2
+            exit 2
+        fi
+        echo "LIMIT_EXAMPLE accepted offline. Only the live clock and timezone will be used."
+        exit 0
+    fi
     if [ "$option" = --diagnose ]; then
         if [ "$#" -ne 1 ]; then echo "[ERROR] Use --diagnose alone." >&2; exit 2; fi
         diagnose_usage 2>/dev/null
@@ -665,7 +740,7 @@ fi
 # Newest formats: You've hit your limit · resets 2am (Europe/Paris)
 #                 You've hit your session limit · resets 4:20am (Europe/Warsaw)
 #                 You've hit your 5-hour limit · resets 12:10pm (America/Denver)
-LIMIT_MSG=$(detect_limit_message "$CLAUDE_OUTPUT") || LIMIT_MSG=""
+LIMIT_MSG=$(resolve_usage_message "$CLAUDE_OUTPUT" "$RET_CODE") || LIMIT_MSG=""
 
 # Test mode: simulate usage limit
 if [ "$TEST_MODE" = true ]; then
