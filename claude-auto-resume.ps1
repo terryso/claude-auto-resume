@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 
-$VERSION = '1.4.1'
+$VERSION = '1.6.0-dev'
 $DEFAULT_PROMPT = 'continue'
 $USE_CONTINUE_FLAG = $false
 $EXECUTE_MODE = $false
@@ -50,6 +50,7 @@ OPTIONS:
     -h, --help           Show this help
     -v, --version        Show version information
     --check              Show system check information
+    --diagnose           Probe Claude (may use quota), print redacted JSON and exit
     --test-mode SECONDS   [DEV] Simulate usage limit with specified wait time in seconds
 
 EXAMPLES:
@@ -180,7 +181,7 @@ function Execute-CustomCommand {
 
 # Inspect only the latest rate event, terminal error and non-JSON diagnostics.
 function ConvertFrom-UsageCheck {
-  param([string]$Raw, [long]$Now)
+  param([string]$Raw, [long]$Now, $Diagnostic)
   $info = $null
   $result = $null
   $plain = @()
@@ -190,6 +191,14 @@ function ConvertFrom-UsageCheck {
     catch { continue }
     if ($event.type -eq 'rate_limit_event') { $info = $event.rate_limit_info }
     if ($event.type -eq 'result') { $result = $event }
+  }
+  if ($null -ne $Diagnostic) {
+    if ($info.status -is [string] -and $info.status -cmatch '\A(allowed|allowed_warning|rejected)\z') {
+      $Diagnostic.status = $info.status
+    }
+    if ($info.rateLimitType -is [string] -and $info.rateLimitType -cmatch '\A(five_hour|seven_day|seven_day_opus|seven_day_sonnet|overage)\z') {
+      $Diagnostic.limitType = $info.rateLimitType
+    }
   }
   if ($result.is_error -eq $false -and $result.subtype -eq 'success') { return '' }
   if ($info.status -eq 'rejected') {
@@ -202,6 +211,10 @@ function ConvertFrom-UsageCheck {
     }
     foreach ($ts in $candidates) {
       if (($ts -is [int] -or $ts -is [long]) -and $ts -ge $Now -and $ts -le ($Now + 18000)) {
+        if ($null -ne $Diagnostic) {
+          $Diagnostic.detectedFormat = 'structured'
+          $Diagnostic.limitType = 'five_hour'
+        }
         return "Claude AI usage limit reached|$ts"
       }
     }
@@ -213,13 +226,18 @@ function ConvertFrom-UsageCheck {
 }
 
 function Invoke-UsageCheck {
-  $res = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check','--output-format','stream-json','--verbose') -TimeoutSeconds 300
+  param($Diagnostic)
+  $extra = @()
+  if ($null -ne $Diagnostic) {
+    $extra = @('--no-session-persistence', '--tools', '', '--disallowedTools', 'mcp__*')
+  }
+  $res = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments (@('-p','check','--output-format','stream-json','--verbose') + $extra) -TimeoutSeconds 300
   if ($res.ExitCode -ne 0 -and $res.ExitCode -ne 124 -and
       $res.Output -match '(?im)^(error: )?(unknown|unsupported|invalid) (option|argument|value).*(--output-format|stream-json|--verbose)') {
-    return Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check') -TimeoutSeconds 300
+    return Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments (@('-p','check') + $extra) -TimeoutSeconds 300
   }
   if ($res.Output) {
-    $res.Output = ConvertFrom-UsageCheck -Raw $res.Output -Now (Get-CurrentEpoch)
+    $res.Output = ConvertFrom-UsageCheck -Raw $res.Output -Now (Get-CurrentEpoch) -Diagnostic $Diagnostic
     if (-not $res.Output) { $res.Output = 'No actionable five-hour limit in CLI events.' }
   }
   return $res
@@ -319,9 +337,64 @@ function Get-CurrentEpoch {
   return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 }
 
+# Whitelisted report only. Never include raw CLI lines or exception messages.
+function Write-UsageDiagnostic {
+  $platform = 'windows'
+  if ($IsMacOS) { $platform = 'darwin' }
+  if ($IsLinux) { $platform = 'linux' }
+  $report = [ordered]@{
+    scriptVersion = $VERSION
+    claudeVersion = 'unknown'
+    platform = $platform
+    exitCode = 127
+    detectedFormat = 'none'
+    limitType = 'unknown'
+    status = 'cli_unavailable'
+    resetsAt = $null
+    timezone = [DateTimeOffset]::Now.ToString('zzz').Replace(':','')
+    parseSuccess = $false
+  }
+  try {
+    $versionProbe = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('--version') -TimeoutSeconds 10
+    if ($versionProbe.Output -match '^v?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})(?:\s|$)') {
+      $report.claudeVersion = $Matches[1]
+    }
+    $report.status = 'probe_failed'
+    $res = Invoke-UsageCheck -Diagnostic $report
+    $report.exitCode = [int]$res.ExitCode
+    $message = Get-LimitMessage -ClaudeOutput $res.Output
+    if ($res.ExitCode -eq 124) {
+      $report.status = 'timeout'
+    } elseif ($message) {
+      $report.status = 'invalid_reset'
+      if ($message -match 'Claude AI usage limit reached\|') {
+        if ($report.detectedFormat -ne 'structured') { $report.detectedFormat = 'legacy' }
+        $report.resetsAt = Extract-OldFormatTimestamp -ClaudeOutput $message
+      } else {
+        $report.detectedFormat = 'text'
+        $report.resetsAt = Extract-NewFormatTimestamp -ClaudeOutput $message -Now ([DateTimeOffset]::FromUnixTimeSeconds((Get-CurrentEpoch)))
+        if ($message -match 'session|5-hour') { $report.limitType = 'five_hour' }
+      }
+      $report.parseSuccess = $true
+      $report.status = 'rejected'
+    } elseif ($report.status -eq 'probe_failed' -and $res.ExitCode -eq 0 -and $res.Output) {
+      $report.status = 'no_limit_detected'
+    }
+  } catch {
+    # Preserve the last safe status without emitting the exception.
+    $report.resetsAt = $null
+  }
+  $report | ConvertTo-Json -Compress
+}
+
 # Keep the production decision path callable for offline integration tests.
 function Invoke-Main {
 try {
+  if ($args -contains '--diagnose') {
+    if ($args.Count -ne 1) { Write-Host '[ERROR] Use --diagnose alone.'; exit 2 }
+    Write-UsageDiagnostic
+    exit 0
+  }
   # Parse args
   $CUSTOM_PROMPT = $DEFAULT_PROMPT
 

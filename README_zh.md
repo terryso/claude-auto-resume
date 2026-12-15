@@ -190,6 +190,12 @@ chmod +x claude-auto-resume.sh
 - **-v, --version**：显示版本信息
 - **--check**：显示系统检查信息
 
+## 仅诊断限额，不恢复任务
+
+在可信目录中单独运行 `./claude-auto-resume.sh --diagnose`，Windows 使用 `.\claude-auto-resume.cmd --diagnose`。诊断会向 Claude 发送真实的 `check` 请求，可能消耗额度。它要求 CLI 禁用会话保存、内置工具和 MCP 工具，不传入跳过权限确认的参数，不会等到重置时间、恢复任务、运行自定义命令或自动提交报告。
+
+命令输出一行 JSON。分享前请检查其中的版本、平台、CLI 退出码、识别格式、限额类型、状态、重置时间戳（Unix 秒）和当前系统的 UTC 偏移（`timezone`）。报告不包含原始输出、凭据、提示词或会话 ID。`parseSuccess` 表示是否解析到了可用的重置时间，未触发限额时也可能为 `false`。诊断生成报告后正常退出，底层 CLI 的运行结果请查看 JSON 中的 `exitCode` 和 `status`。
+
 ## 会话类型
 
 ### 开始新会话（默认）

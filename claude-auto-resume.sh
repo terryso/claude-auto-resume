@@ -4,7 +4,7 @@
 # Depends only on standard shell commands and claude CLI
 
 # Version information
-VERSION="1.5.0"
+VERSION="1.6.0-dev"
 
 # Default prompt to use when resuming
 DEFAULT_PROMPT="continue"
@@ -170,37 +170,48 @@ decode_usage_check() {
         ([$rows[] | select(.type == "result")] | last) as $result |
         ([$rows[] | select(.type == "rate_limit_event") | .rate_limit_info | objects] | last) as $info |
         ($info.unifiedWindows.five_hour // {}) as $five |
-        if $result.is_error == false and $result.subtype == "success" then ""
+        # Internal header, generated only from whitelisted labels.
+        (if ($info.status | type) == "string" and (["allowed","allowed_warning","rejected"] | index($info.status)) != null
+         then $info.status else "unknown" end) as $status |
+        (if ($info.rateLimitType | type) == "string" and (["five_hour","seven_day","seven_day_opus","seven_day_sonnet","overage"] | index($info.rateLimitType)) != null
+         then $info.rateLimitType else "unknown" end) as $kind |
+        "none \($status) \($kind)" as $header |
+        ([$result | error_text] + [$rows[].plain // empty] | join("\n")) as $fallback |
+        if $result.is_error == false and $result.subtype == "success" then $header
         elif $info.status == "rejected" and ($info.isUsingOverage != true) and
             ($info.rateLimitType == "five_hour" or
              ($info.rateLimitType == null and $five.status == "rejected")) then
             ([($info | select(.rateLimitType == "five_hour") | .resetsAt),
               ($five | select(.status == "rejected") | .resetsAt)] | map(select(epoch)) | first) as $ts |
-            if $ts then "Claude AI usage limit reached|\($ts)"
-            else ([$result | error_text] + [$rows[].plain // empty] | join("\n")) end
+            if $ts then "structured rejected five_hour", "Claude AI usage limit reached|\($ts)"
+            else $header, $fallback end
         elif $info.status == "rejected" and ($info.isUsingOverage or
-            ($info.rateLimitType // "" | test("^(seven_day|overage)"))) then ""
-        else ([$result | error_text] + [$rows[].plain // empty] | join("\n")) end
+            ($info.rateLimitType // "" | test("^(seven_day|overage)"))) then $header
+        else $header, $fallback end
     '
 }
 
 # Prefer one structured probe. Legacy clients rejecting the flags have not
 # submitted a prompt, so only that specific failure permits a plain retry.
 run_usage_check() {
-    local raw
+    local raw decoded
+    CHECK_FORMAT=none CHECK_STATUS=unknown CHECK_KIND=unknown
     if command -v jq >/dev/null 2>&1; then
-        raw=$(portable_timeout 300 claude -p check --output-format stream-json --verbose 2>&1)
+        raw=$(portable_timeout 300 claude -p check --output-format stream-json --verbose "$@" 2>&1)
         RET_CODE=$?
         if [ "$RET_CODE" -eq 0 ] || [ "$RET_CODE" -eq 124 ] ||
            ! printf '%s\n' "$raw" | grep -Eiq "^(error: )?(unknown|unsupported|invalid) (option|argument|value).*(--output-format|stream-json|--verbose)"; then
-            CLAUDE_OUTPUT=$(printf '%s\n' "$raw" | decode_usage_check "$(date +%s)") || return 2
+            decoded=$(printf '%s\n' "$raw" | decode_usage_check "$(date +%s)") || return 2
+            read -r CHECK_FORMAT CHECK_STATUS CHECK_KIND <<< "$decoded"
+            CLAUDE_OUTPUT=""
+            if [[ "$decoded" == *$'\n'* ]]; then CLAUDE_OUTPUT="${decoded#*$'\n'}"; fi
             if [ -n "$raw" ] && [ -z "$CLAUDE_OUTPUT" ]; then
                 CLAUDE_OUTPUT="No actionable five-hour limit in CLI events."
             fi
             return 0
         fi
     fi
-    CLAUDE_OUTPUT=$(portable_timeout 300 claude -p check 2>&1)
+    CLAUDE_OUTPUT=$(portable_timeout 300 claude -p check "$@" 2>&1)
     RET_CODE=$?
     return 0
 }
@@ -360,6 +371,54 @@ validate_claude_cli() {
     fi
 }
 
+# Emit only fixed labels, validated numbers and the local UTC offset. Never
+# print a raw CLI line, exception, path, prompt or arbitrary environment value.
+diagnose_usage() {
+    local version=unknown platform=unknown offset=unknown probe_version msg ts=null ok=false
+    local format=none status=unknown kind=unknown code=127
+    case "$(uname -s)" in Darwin) platform=darwin;; Linux) platform=linux;; esac
+    offset=$(date +%z)
+    [[ "$offset" =~ ^[+-][0-9]{4}$ ]] || offset=unknown
+    if command -v claude >/dev/null 2>&1; then
+        probe_version=$(portable_timeout 10 claude --version 2>/dev/null)
+        if [[ "$probe_version" =~ ^v?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})([[:space:]]|$) ]]; then
+            version="${BASH_REMATCH[1]}"
+        fi
+        if run_usage_check --no-session-persistence --tools "" --disallowedTools 'mcp__*'; then
+            code=$RET_CODE
+            format=$CHECK_FORMAT
+            status=$CHECK_STATUS
+            kind=$CHECK_KIND
+            if [ "$code" -eq 124 ]; then
+                status=timeout
+            elif msg=$(detect_limit_message "$CLAUDE_OUTPUT"); then
+                if [ "$format" != structured ]; then
+                    format=text
+                    case "$msg" in *"Claude AI usage limit reached|"*) format=legacy;; esac
+                fi
+                if ts=$(parse_limit_message "$msg"); then
+                    ok=true
+                    status=rejected
+                    if [[ "$msg" =~ (session|5-hour) ]]; then kind=five_hour; fi
+                else
+                    ts=null
+                    status=invalid_reset
+                fi
+            elif [ "$status" = unknown ]; then
+                if [ "$code" -eq 0 ] && [ -n "$CLAUDE_OUTPUT" ]; then status=no_limit_detected
+                else status=probe_failed; fi
+            fi
+        else
+            code=$RET_CODE
+            status=probe_failed
+        fi
+    else
+        status=cli_unavailable
+    fi
+    printf '{"scriptVersion":"%s","claudeVersion":"%s","platform":"%s","exitCode":%s,"detectedFormat":"%s","limitType":"%s","status":"%s","resetsAt":%s,"timezone":"%s","parseSuccess":%s}\n' \
+        "$VERSION" "$version" "$platform" "$code" "$format" "$kind" "$status" "$ts" "$offset" "$ok"
+}
+
 # Function to show help
 show_help() {
     cat << EOF
@@ -375,6 +434,7 @@ OPTIONS:
     -h, --help           Show this help
     -v, --version        Show version information
     --check              Show system check information
+    --diagnose           Probe Claude (may use quota), print redacted JSON and exit
     --test-mode SECONDS   [DEV] Simulate usage limit with specified wait time in seconds
     --test-new-format     [DEV] Use with --test-mode to simulate new format messages
 
@@ -396,6 +456,15 @@ EOF
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
+
+# Diagnostics are mutually exclusive with every execution mode.
+for option in "$@"; do
+    if [ "$option" = --diagnose ]; then
+        if [ "$#" -ne 1 ]; then echo "[ERROR] Use --diagnose alone." >&2; exit 2; fi
+        diagnose_usage 2>/dev/null
+        exit 0
+    fi
+done
 
 # Parse command line arguments
 CUSTOM_PROMPT="$DEFAULT_PROMPT"

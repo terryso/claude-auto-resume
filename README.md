@@ -198,6 +198,12 @@ chmod +x claude-auto-resume.sh
 - **-v, --version**: Show version information
 - **--check**: Show system check information
 
+## Diagnose a limit without resuming
+
+Run `./claude-auto-resume.sh --diagnose` or `.\claude-auto-resume.cmd --diagnose` on Windows in a trusted directory. Use the flag alone. It sends a real `check` prompt to Claude and may use quota. The probe requests no session persistence, disables built-in and MCP tools, and never passes the permission bypass flag. It does not wait for a reset, run your task, or post a report.
+
+The command prints a single JSON object. Review it before sharing. It contains versions, platform, CLI exit code, detection format, limit type, status, reset epoch in seconds and current local UTC offset (`timezone`). It excludes raw output, credentials, prompts and session IDs. `parseSuccess` means that the parser found a usable reset time. A normal, unrestricted account can therefore return `false`. The diagnostic command exits successfully when it prints the report, even if the underlying CLI failed. Check `exitCode` and `status` in the JSON.
+
 ## Session Types
 
 ### Start New Session (Default)

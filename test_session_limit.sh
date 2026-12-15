@@ -58,8 +58,13 @@ echo $((now + $1)) > "$MOCK_CLOCK"
 EOF
 cat > "$mock_dir/claude" <<'EOF'
 #!/bin/bash
+if [ "$1" = --version ]; then echo "2.1.347 (SENSITIVE)"; exit 0; fi
 if [ "$1" = --help ]; then echo --dangerously-skip-permissions; exit 0; fi
 if [ "$1" = -p ] && [ "$2" = check ]; then
+    if [ "${EXPECT_DIAG:-}" = 1 ]; then
+        [ "$*" = '-p check --output-format stream-json --verbose --no-session-persistence --tools  --disallowedTools mcp__*' ] || exit 99
+        echo 'SENSITIVE' >&2
+    fi
     if [ "${EXPECT_PLAIN:-}" = 1 ] && [ "$#" -ne 2 ]; then exit 98; fi
     if [ "${EXPECT_STREAM:-}" = 1 ] && [ "$*" != '-p check --output-format stream-json --verbose' ]; then exit 97; fi
     if [ "${MOCK_LEGACY:-}" = 1 ] && [ "$#" -gt 2 ]; then
@@ -150,6 +155,39 @@ if command -v jq >/dev/null 2>&1; then
 else
     echo 'SKIP: install jq to run stream-json tests'
 fi
+
+# Only a version request and one bounded, non-resuming usage probe are allowed.
+check_diagnostic() {
+    local payload="$1" expected="$2" report
+    : > "$MOCK_CALLS"
+    echo 1796947198 > "$MOCK_CLOCK"
+    report=$(PATH="$mock_dir:$PATH" MOCK_OUTPUT="$payload" MOCK_RC=1 EXPECT_DIAG=1 \
+        "$DIR/claude-auto-resume.sh" --diagnose 2>&1) || fail 'diagnostic command'
+    [ "$(cat "$MOCK_CALLS")" = check ] || fail 'diagnostic called resume or skipped probe'
+    [ "$(cat "$MOCK_CLOCK")" = 1796947198 ] || fail 'diagnostic slept'
+    [[ "$report" != *SENSITIVE* ]] || fail 'diagnostic leaked raw output'
+    printf '%s\n' "$report" | jq -es "length == 1 and (.[0] | .exitCode == 1 and .claudeVersion == \"2.1.347\" and ($expected))" >/dev/null || fail "diagnostic: $expected"
+    echo "PASS: diagnostic $expected"
+}
+if command -v jq >/dev/null 2>&1; then
+    check_diagnostic '{"type":"rate_limit_event","session_id":"SENSITIVE","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796947200}}' \
+      '.detectedFormat == "structured" and .resetsAt == 1796947200 and .parseSuccess and .limitType == "five_hour"'
+    check_diagnostic "SENSITIVE You've hit your 5-hour limit · resets 5:30am (Asia/Calcutta)" \
+      '.detectedFormat == "text" and .resetsAt == 1796947200 and .parseSuccess'
+    check_diagnostic "Claude AI usage limit reached|1796947200 SENSITIVE" \
+      '.detectedFormat == "legacy" and .parseSuccess'
+    check_diagnostic "You've hit your session limit · resets 5am (SENSITIVE)" \
+      '.status == "invalid_reset" and .resetsAt == null and .parseSuccess == false'
+    check_diagnostic '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":1796947200}}' \
+      '.limitType == "seven_day" and .parseSuccess == false and .resetsAt == null'
+    check_diagnostic '{"type":"rate_limit_event","rate_limit_info":{"status":"SENSITIVE","rateLimitType":"SENSITIVE"}}' \
+      '.status == "probe_failed" and .limitType == "unknown"'
+fi
+: > "$MOCK_CALLS"
+if PATH="$mock_dir:$PATH" "$DIR/claude-auto-resume.sh" -e 'echo SENSITIVE' --diagnose >/dev/null 2>&1; then
+    fail 'diagnose accepted other options'
+fi
+[ ! -s "$MOCK_CALLS" ] || fail 'mixed mode started Claude'
 
 # Exercise the production BSD watchdog branch even on Linux.
 (

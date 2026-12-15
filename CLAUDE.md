@@ -46,10 +46,11 @@ chmod +x claude-auto-resume.sh
 - `claude-auto-resume -p "prompt"` - Start new session with custom prompt using flag
 - `claude-auto-resume -c "continue task"` - Continue previous conversation with custom prompt
 - `claude-auto-resume -c -p "prompt"` - Continue previous conversation with custom prompt using flag
+- `claude-auto-resume --diagnose` - Run a real, tool-disabled check and print a redacted JSON report without waiting or resuming. Use mocks in tests.
 - `claude-auto-resume --help` - Show help and usage examples
 - `./claude-auto-resume.sh` - Execute the script locally
 - `chmod +x claude-auto-resume.sh` - Make the script executable
-- `make test` - Test script syntax
+- `make test` - Run syntax and offline regression tests
 
 ## Architecture
 

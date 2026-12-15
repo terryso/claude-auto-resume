@@ -1,4 +1,4 @@
-﻿param([switch]$PipeTest, [switch]$MockRun, [string]$Prompt = 'test', [switch]$ContinueSession)
+﻿param([switch]$DiagnosticRun, [switch]$PipeTest, [switch]$MockRun, [string]$Prompt = 'test', [switch]$ContinueSession)
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/claude-auto-resume.ps1"
@@ -17,13 +17,17 @@ if ($MockRun) {
     function Validate-ClaudeCLI {}
     function Start-Sleep {
         param([int]$Seconds)
+        if ($DiagnosticRun) { throw 'Diagnostic attempted to sleep' }
         $script:Clock += $Seconds
         if ($script:Clock -gt ([long]$env:MOCK_NOW + 12)) { throw 'Excessive wait' }
     }
     function Invoke-ProcessWithTimeout {
         param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds)
+        if ($Arguments[0] -eq '--version') { return @{ExitCode=0; Output='2.1.347 (SENSITIVE)'} }
         if ($Arguments.Count -ge 2 -and $Arguments[0] -eq '-p' -and $Arguments[1] -eq 'check') {
-            if (($Arguments -join ' ') -ne '-p check --output-format stream-json --verbose') { throw 'Missing stream arguments' }
+            $wanted = '-p check --output-format stream-json --verbose'
+            if ($DiagnosticRun) { $wanted += ' --no-session-persistence --tools  --disallowedTools mcp__*' }
+            if (($Arguments -join ' ') -ne $wanted) { throw 'Missing stream arguments' }
             Add-Content -LiteralPath $env:MOCK_CALLS -Value 'check'
             return @{ ExitCode = [int]$env:MOCK_RC; Output = $env:MOCK_OUTPUT }
         }
@@ -31,6 +35,7 @@ if ($MockRun) {
         Add-Content -LiteralPath $env:MOCK_CALLS -Value "clock|$script:Clock"
         return @{ ExitCode = 0; Output = 'mock resumed' }
     }
+    if ($DiagnosticRun) { Invoke-Main --diagnose }
     if ($ContinueSession) { Invoke-Main -c $Prompt }
     else { Invoke-Main $Prompt }
     throw 'Production main returned without exiting'
@@ -100,6 +105,34 @@ Write-Host 'PASS: native process output and argument boundaries'
 $callFile = [IO.Path]::GetTempFileName()
 try {
     $env:MOCK_CALLS = $callFile
+    function Assert-Diagnostic {
+        param([string]$Message, [string]$Format, [string]$Status, [bool]$Success)
+        Clear-Content -LiteralPath $env:MOCK_CALLS
+        $env:MOCK_OUTPUT = $Message
+        $env:MOCK_RC = '1'
+        $env:MOCK_NOW = '1796947198'
+        $json = & $engine -NoProfile -ExecutionPolicy Bypass -File $testScript -MockRun -DiagnosticRun
+        if ($LASTEXITCODE -ne 0 -or @($json).Count -ne 1 -or $json -match 'SENSITIVE') {
+            throw 'Invalid or unredacted diagnostic'
+        }
+        $report = $json | ConvertFrom-Json
+        $calls = @(Get-Content -LiteralPath $env:MOCK_CALLS)
+        if ($calls.Count -ne 1 -or $calls[0] -ne 'check' -or $report.exitCode -ne 1 -or
+            $report.claudeVersion -ne '2.1.347' -or $report.status -ne $Status -or
+            $report.detectedFormat -ne $Format -or $report.parseSuccess -ne $Success) {
+            throw "Invalid diagnostic result for $Format / $Status"
+        }
+        if (($Success -and $report.resetsAt -ne 1796947200) -or (!$Success -and $null -ne $report.resetsAt)) {
+            throw 'Incorrect diagnostic timestamp'
+        }
+        Write-Host "PASS: diagnostic $Format / $Status"
+    }
+    Assert-Diagnostic '{"type":"rate_limit_event","session_id":"SENSITIVE","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796947200}}' structured rejected $true
+    Assert-Diagnostic "SENSITIVE You've hit your 5-hour limit · resets 5:30am (Asia/Calcutta)" text rejected $true
+    Assert-Diagnostic 'Claude AI usage limit reached|1796947200 SENSITIVE' legacy rejected $true
+    Assert-Diagnostic "You've hit your session limit · resets 5am (SENSITIVE)" text invalid_reset $false
+    Assert-Diagnostic '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day","resetsAt":1796947200}}' none rejected $false
+    Assert-Diagnostic '{"type":"rate_limit_event","rate_limit_info":{"status":"SENSITIVE","rateLimitType":"SENSITIVE"}}' none probe_failed $false
     function Assert-Main {
         param([string]$Message, [int]$ExitCode, [int]$ExpectedCode, [long]$Now, [switch]$ContinueSession)
         Clear-Content -LiteralPath $env:MOCK_CALLS
