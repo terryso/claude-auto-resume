@@ -1,7 +1,14 @@
-﻿param([switch]$MockRun, [string]$Prompt = 'test', [switch]$ContinueSession)
+﻿param([switch]$PipeTest, [switch]$MockRun, [string]$Prompt = 'test', [switch]$ContinueSession)
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/claude-auto-resume.ps1"
+
+if ($PipeTest) {
+    [Console]::Out.WriteLine(('x' * 131072))
+    [Console]::Error.WriteLine(('y' * 131072))
+    [Console]::Out.WriteLine("prompt=[$Prompt]")
+    exit 1
+}
 
 if ($MockRun) {
     $script:Clock = [long]$env:MOCK_NOW
@@ -81,6 +88,15 @@ Write-Host 'All PowerShell parser regressions passed.'
 # Run main in child PowerShell because the production code deliberately uses exit.
 $engine = (Get-Process -Id $PID).Path
 $testScript = $PSCommandPath
+# Exercise the actual process wrapper outside the mocked control-flow tests.
+$probe = Invoke-ProcessWithTimeout -FilePath $engine -TimeoutSeconds 20 -Arguments @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $testScript, '-PipeTest', '-Prompt', 'space test'
+)
+if ($probe.ExitCode -ne 1 -or !$probe.Output.Contains('prompt=[space test]') -or
+    !$probe.Output.Contains(('x' * 131072)) -or !$probe.Output.Contains(('y' * 131072))) {
+    throw "Process wrapper lost output or arguments (exit $($probe.ExitCode))"
+}
+Write-Host 'PASS: native process output and argument boundaries'
 $callFile = [IO.Path]::GetTempFileName()
 try {
     $env:MOCK_CALLS = $callFile
@@ -124,3 +140,6 @@ try {
     Remove-Item Env:MOCK_CALLS, Env:MOCK_NOW, Env:MOCK_OUTPUT, Env:MOCK_RC -ErrorAction SilentlyContinue
 }
 Write-Host 'All PowerShell main regressions passed.'
+# Negative cases above deliberately leave a nonzero child LASTEXITCODE.
+# Unhandled assertion failures terminate before this line.
+exit 0
