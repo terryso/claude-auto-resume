@@ -60,7 +60,7 @@ The project follows a single-file architecture:
 
 ### Core Logic Flow
 1. Parses command line arguments for custom prompt and session type (new vs continue)
-2. Runs `claude -p 'check'` command
+2. Requests stream-json with --verbose when jq or PowerShell is available. Prefer the rejected five_hour reset epoch, then parse supported CLI errors.
 3. Parses output for usage limit messages such as `Claude AI usage limit reached|<timestamp>`, `5-hour limit reached ∙ resets 3am`, `You've hit your limit · resets 4:20am (Europe/Warsaw)`, and `You've hit your session limit · resets 4:20am (Europe/Warsaw)`
 4. Calculates wait time from timestamp
 5. Displays countdown timer and waits
@@ -83,4 +83,4 @@ The script includes robust error handling for:
 
 ## Testing
 
-Manual testing is used as specified in the PRD. The script is designed to be deterministic and handles various output scenarios from the Claude CLI.
+Run `make test` for Bash syntax, fixed-clock parser tests and offline mock-CLI integration tests. Run `pwsh -NoProfile -File test_message_formats.ps1` (or Windows PowerShell 5.1 with `powershell -NoProfile -File test_message_formats.ps1`) for PowerShell parser and mocked main-path tests. The regression workflow runs Linux, macOS and both Windows PowerShell editions. Live Claude authentication and actual service behaviour still require manual testing.

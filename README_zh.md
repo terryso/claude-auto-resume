@@ -160,13 +160,17 @@ chmod +x claude-auto-resume.sh
 
 ## 工作原理
 
-1. **检测限制**：执行 `claude -p 'check'` 命令
+1. **检测限制**。默认运行 `claude -p check --output-format stream-json --verbose`。PowerShell 使用内置 JSON 解析器，Bash 使用可选的 `jq`。没有 `jq` 或旧版 CLI 不支持相关选项时，使用纯文本检查。
+   - 优先读取被拒绝的五小时窗口的 `resetsAt`（Unix 秒）。接近限额的警告、正在使用额外额度或仅触发周限额时不会自动执行任务。若缺少有效时间戳，则从同一次检查的错误文本中解析重置时间。
 2. **解析输出**：查找支持的使用限制消息，包括：
    - `Claude AI usage limit reached|<timestamp>`
    - `5-hour limit reached ∙ resets 3am`
    - `You've hit your limit · resets 4:20am (Europe/Warsaw)`
    - `You've hit your session limit · resets 4:20am (Europe/Warsaw)`
+   - `You've hit your 5-hour limit · resets 12:10pm (America/Denver)`
 3. **计算等待时间**：根据时间戳计算所需等待时间
+   - 消息包含时区时，按该时区计算下一次重置时间（支持分钟）；不包含时区时，使用系统时区。未知时区将明确报错。
+   - Windows 推荐使用启用 ICU 的 PowerShell 7，以支持更多 IANA 时区。Windows PowerShell 5.1 提供常用时区的显式映射，包括纽约、加尔各答、华沙和巴黎。
 4. **显示倒计时**：实时显示剩余等待时间
 5. **自动恢复**：自动执行以下命令之一：
    - `claude --dangerously-skip-permissions -p "<custom-prompt>"` （新会话，默认）

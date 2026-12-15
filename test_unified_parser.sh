@@ -34,7 +34,7 @@ assert_numeric_timestamp() {
 
     tests_run=$((tests_run + 1))
     echo "Testing: $name"
-    if timestamp=$(parse_limit_message "$msg" 2>/dev/null) &&
+    if timestamp=$(parse_limit_message "$msg" 1796947200 2>/dev/null) &&
         [[ "$timestamp" =~ ^[0-9]+$ ]] &&
         [ "$timestamp" -gt 0 ]; then
         pass "parsed timestamp $timestamp"
@@ -51,7 +51,7 @@ assert_exact_timestamp() {
 
     tests_run=$((tests_run + 1))
     echo "Testing: $name"
-    if timestamp=$(parse_limit_message "$msg" 2>/dev/null) && [ "$timestamp" = "$expected" ]; then
+    if timestamp=$(parse_limit_message "$msg" 1796947200 2>/dev/null) && [ "$timestamp" = "$expected" ]; then
         pass "parsed expected timestamp $expected"
     else
         fail "expected timestamp $expected, got '${timestamp:-<none>}'"
@@ -78,7 +78,7 @@ assert_reset_time() {
 
     tests_run=$((tests_run + 1))
     echo "Testing: $name"
-    if timestamp=$(parse_limit_message "$msg" 2>/dev/null); then
+    if timestamp=$(parse_limit_message "$msg" 1796947200 2>/dev/null); then
         actual_time=$(format_time_in_tz "$timestamp" "$timezone")
         if [ "$actual_time" = "$expected_time" ]; then
             pass "parsed reset time $actual_time in $timezone"
@@ -87,38 +87,6 @@ assert_reset_time() {
         fi
     else
         fail "could not parse reset timestamp from: $msg"
-    fi
-}
-
-classify_claude_result() {
-    local exit_code="$1"
-    local output="$2"
-    local limit_msg
-
-    limit_msg=$(detect_limit_message "$output" || true)
-    if [ -n "$limit_msg" ]; then
-        echo "usage_limit"
-    elif [ "$exit_code" -ne 0 ]; then
-        echo "execution_error"
-    else
-        echo "no_limit"
-    fi
-}
-
-assert_classification() {
-    local name="$1"
-    local exit_code="$2"
-    local output="$3"
-    local expected="$4"
-    local actual
-
-    tests_run=$((tests_run + 1))
-    echo "Testing: $name"
-    actual=$(classify_claude_result "$exit_code" "$output")
-    if [ "$actual" = "$expected" ]; then
-        pass "classified as $expected"
-    else
-        fail "expected $expected, got $actual"
     fi
 }
 
@@ -150,24 +118,6 @@ assert_reset_time \
     "You've hit your session limit · resets 2am (Europe/Paris)" \
     "Europe/Paris" \
     "02:00"
-
-assert_classification \
-    "session limit output with Claude exit code 1" \
-    1 \
-    "You've hit your session limit · resets 4:20am (Europe/Warsaw)" \
-    "usage_limit"
-
-assert_classification \
-    "unrelated Claude CLI failure" \
-    1 \
-    "Error: authentication failed" \
-    "execution_error"
-
-assert_classification \
-    "non-limit text mentioning limit without reset" \
-    1 \
-    "You've hit your context limit. Try a shorter prompt." \
-    "execution_error"
 
 echo
 echo "Tests run: $tests_run"

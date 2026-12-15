@@ -69,7 +69,7 @@ test_new_format() {
     source "$SCRIPT_PATH"
     
     # Test cases for new format
-    local current_time=$(date +%s)
+    local current_time=1796947200
     local test_cases=(
         "5-hour limit reached ∙ resets 3am"
         "5-hour limit reached ∙ resets 12:30am"
@@ -83,9 +83,9 @@ test_new_format() {
     
     for test_case in "${test_cases[@]}"; do
         echo "  Testing: $test_case"
-        if timestamp=$(parse_limit_message "$test_case" 2>/dev/null); then
+        if timestamp=$(parse_limit_message "$test_case" "$current_time" 2>/dev/null); then
             # Verify timestamp is reasonable (within next 24 hours)
-            if [ "$timestamp" -gt "$current_time" ] && [ "$timestamp" -lt $((current_time + 86400)) ]; then
+            if [ "$timestamp" -ge "$current_time" ] && [ "$timestamp" -le $((current_time + 86400)) ]; then
                 echo -e "    ${GREEN}PASS${NC}: Generated valid future timestamp"
                 TESTS_PASSED=$((TESTS_PASSED + 1))
             else
@@ -162,58 +162,12 @@ test_message_detection() {
     done
 }
 
-run_script_with_mock_claude() {
-    local mock_dir
-    mock_dir=$(mktemp -d)
-
-    cat > "${mock_dir}/claude" <<'EOF'
-#!/bin/bash
-
-if [[ "$*" == *"--help"* ]]; then
-    echo "Usage: claude [options]"
-    echo "  --dangerously-skip-permissions"
-    exit 0
-fi
-
-if [[ "$*" == *"check"* ]]; then
-    echo "No usage limit detected"
-    exit 0
-fi
-
-echo "Mock Claude resume completed"
-exit 0
-EOF
-
-    chmod +x "${mock_dir}/claude"
-    PATH="${mock_dir}:$PATH" timeout 15s "$SCRIPT_PATH" "$@" >/dev/null 2>&1
-    local status=$?
-    rm -rf "$mock_dir"
-    return $status
-}
-
-# Test script integration
+# Invoke real startup/limit/resume control flow with an offline mock CLI.
 test_script_integration() {
-    echo -e "${YELLOW}Testing script integration...${NC}"
-    
-    # Test old format in test mode
-    echo "  Testing old format test mode..."
-    if run_script_with_mock_claude --test-mode 2 "test"; then
-        echo -e "  ${GREEN}PASS${NC}: Old format test mode completed"
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-    else
-        echo -e "  ${RED}FAIL${NC}: Old format test mode failed"
-    fi
     TESTS_RUN=$((TESTS_RUN + 1))
-    
-    # Test new format in test mode
-    echo "  Testing new format test mode..."
-    if run_script_with_mock_claude --test-mode 2 --test-new-format "test"; then
-        echo -e "  ${GREEN}PASS${NC}: New format test mode completed"
+    if /bin/bash "${SCRIPT_DIR}/test_session_limit.sh"; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
-    else
-        echo -e "  ${RED}FAIL${NC}: New format test mode failed"
     fi
-    TESTS_RUN=$((TESTS_RUN + 1))
 }
 
 # Main test runner

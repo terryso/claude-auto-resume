@@ -1,0 +1,126 @@
+﻿param([switch]$MockRun, [string]$Prompt = 'test', [switch]$ContinueSession)
+
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/claude-auto-resume.ps1"
+
+if ($MockRun) {
+    $script:Clock = [long]$env:MOCK_NOW
+    function Get-CurrentEpoch { return $script:Clock }
+    function Check-NetworkConnectivity { return $true }
+    function Validate-ClaudeCLI {}
+    function Start-Sleep {
+        param([int]$Seconds)
+        $script:Clock += $Seconds
+        if ($script:Clock -gt ([long]$env:MOCK_NOW + 12)) { throw 'Excessive wait' }
+    }
+    function Invoke-ProcessWithTimeout {
+        param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds)
+        if ($Arguments.Count -ge 2 -and $Arguments[0] -eq '-p' -and $Arguments[1] -eq 'check') {
+            if (($Arguments -join ' ') -ne '-p check --output-format stream-json --verbose') { throw 'Missing stream arguments' }
+            Add-Content -LiteralPath $env:MOCK_CALLS -Value 'check'
+            return @{ ExitCode = [int]$env:MOCK_RC; Output = $env:MOCK_OUTPUT }
+        }
+        Add-Content -LiteralPath $env:MOCK_CALLS -Value ('resume|' + ($Arguments -join '|'))
+        Add-Content -LiteralPath $env:MOCK_CALLS -Value "clock|$script:Clock"
+        return @{ ExitCode = 0; Output = 'mock resumed' }
+    }
+    if ($ContinueSession) { Invoke-Main -c $Prompt }
+    else { Invoke-Main $Prompt }
+    throw 'Production main returned without exiting'
+}
+
+
+function Assert-Epoch {
+    param([string]$Message, [long]$Now, [long]$Expected)
+    $detected = Get-LimitMessage -ClaudeOutput $Message
+    if (-not $detected) { throw "Not detected: $Message" }
+    $actual = Extract-NewFormatTimestamp -ClaudeOutput $detected -Now ([DateTimeOffset]::FromUnixTimeSeconds($Now))
+    if ($actual -ne $Expected) { throw "Expected $Expected, got $actual for $Message" }
+    Write-Host "PASS: $Message -> $actual"
+}
+
+Assert-Epoch "You've hit your session limit · resets 8pm (America/New_York)" 1796947200 1796950800
+Assert-Epoch "You've hit your session limit · resets 5:30am (Asia/Calcutta)" 1796947198 1796947200
+Assert-Epoch "You've hit your session limit · resets 5:30am (Asia/Kolkata)" 1796947201 1797033600
+Assert-Epoch "You've hit your session limit · resets 4:20am (Europe/Warsaw)" 1796947200 1796959200
+Assert-Epoch "You've hit your limit · resets 04:20AM (Europe/Warsaw)" 1796947200 1796959200
+Assert-Epoch "5-hour limit reached · resets 12am (UTC)" 1796947200 1796947200
+Assert-Epoch "5-hour limit reached · resets 12pm (UTC)" 1796947200 1796990400
+Assert-Epoch "You've hit your session limit · resets 8am (America/New_York)" 1772892000 1772971200
+Assert-Epoch "You've hit your 5-hour limit · resets 12:10pm (America/Denver)" 1796947200 1797016200
+Assert-Epoch "You've hit your 5-hour limit · resets 10:30pm (Europe/Rome)." 1796947200 1797024600
+# Preserve no-zone semantics: use the machine's actual zone intentionally.
+$now = [DateTimeOffset]::FromUnixTimeSeconds(1796947200)
+$local = [TimeZoneInfo]::ConvertTime($now, [TimeZoneInfo]::Local)
+$wall = [DateTime]::SpecifyKind($local.Date.AddHours(12), [DateTimeKind]::Unspecified)
+$utc = [TimeZoneInfo]::ConvertTimeToUtc($wall, [TimeZoneInfo]::Local)
+if ($utc -lt $now.UtcDateTime) {
+    $utc = [TimeZoneInfo]::ConvertTimeToUtc($wall.AddDays(1), [TimeZoneInfo]::Local)
+}
+Assert-Epoch '5-hour limit reached · resets 12pm' 1796947200 (([DateTimeOffset]$utc).ToUnixTimeSeconds())
+
+$legacy = Get-LimitMessage -ClaudeOutput "warning`nClaude AI usage limit reached|1735776000`nother output"
+if ((Extract-OldFormatTimestamp -ClaudeOutput $legacy) -ne 1735776000) { throw 'Legacy timestamp regression' }
+foreach ($msg in @('Error: authentication failed', "You've hit your context limit. Try a shorter prompt.", 'unrelated resets 5am')) {
+    if (Get-LimitMessage -ClaudeOutput $msg) { throw "False positive: $msg" }
+}
+foreach ($msg in @(
+    "You've hit your session limit · resets 0am (Europe/Warsaw)",
+    "You've hit your session limit · resets 5:90am (Asia/Calcutta)",
+    "You've hit your session limit · resets 5am (Fake/Zone)",
+    "You've hit your session limit · resets 2:30am (America/New_York)"
+)) {
+    $failed = $false
+    try { $null = Extract-NewFormatTimestamp -ClaudeOutput $msg -Now ([DateTimeOffset]::FromUnixTimeSeconds(1772953140)) }
+    catch { $failed = $true }
+    if (-not $failed) { throw "Invalid message accepted: $msg" }
+    Write-Host "PASS: rejected $msg"
+}
+Write-Host 'All PowerShell parser regressions passed.'
+
+# Run main in child PowerShell because the production code deliberately uses exit.
+$engine = (Get-Process -Id $PID).Path
+$testScript = $PSCommandPath
+$callFile = [IO.Path]::GetTempFileName()
+try {
+    $env:MOCK_CALLS = $callFile
+    function Assert-Main {
+        param([string]$Message, [int]$ExitCode, [int]$ExpectedCode, [long]$Now, [switch]$ContinueSession)
+        Clear-Content -LiteralPath $env:MOCK_CALLS
+        $env:MOCK_OUTPUT = $Message
+        $env:MOCK_RC = [string]$ExitCode
+        $env:MOCK_NOW = [string]$Now
+        $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $testScript, '-MockRun', '-Prompt', 'test prompt')
+        if ($ContinueSession) { $childArgs += '-ContinueSession' }
+        $log = & $engine @childArgs
+        $actual = $LASTEXITCODE
+        if ($actual -ne $ExpectedCode) { throw "Expected exit $ExpectedCode, got $actual : $log" }
+        $calls = @(Get-Content -LiteralPath $env:MOCK_CALLS)
+        if ($ExpectedCode -eq 0 -and $ExitCode -eq 1) {
+            $expected = 'resume|--dangerously-skip-permissions|-p|test prompt'
+            if ($ContinueSession) { $expected = 'resume|-c|--dangerously-skip-permissions|-p|test prompt' }
+            if ($calls.Count -ne 3 -or $calls[0] -ne 'check' -or $calls[1] -ne $expected -or $calls[2] -ne "clock|$($Now + 12)") {
+                throw "Incorrect production resume sequence or wait: $calls"
+            }
+        } elseif ($calls.Count -ne 1 -or $calls[0] -ne 'check') {
+            throw "Unexpected resume: $calls"
+        }
+        Write-Host "PASS main: $Message (exit $actual)"
+    }
+    Assert-Main "You've hit your session limit · resets 8pm (America/New_York)" 1 0 1796950798
+    Assert-Main "You've hit your session limit · resets 5:30am (Asia/Calcutta)" 1 0 1796947198 -ContinueSession
+    Assert-Main 'Claude AI usage limit reached|1796947200' 1 0 1796947198
+    Assert-Main 'Error: authentication failed' 1 1 1796947198
+    Assert-Main "You've hit your session limit · resets 5:90am (Asia/Calcutta)" 1 2 1796947198
+    Assert-Main 'ok' 0 0 1796947198
+    Assert-Main "You've hit your 5-hour limit · resets 12am (UTC)" 1 0 1796947198
+    $cases = Get-Content -LiteralPath "$PSScriptRoot/test_usage_events.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+    foreach ($case in $cases) {
+        Write-Host $case.name
+        Assert-Main ($case.lines -join "`n") $case.exit $case.expected 1796947198
+    }
+} finally {
+    Remove-Item -LiteralPath $callFile -Force
+    Remove-Item Env:MOCK_CALLS, Env:MOCK_NOW, Env:MOCK_OUTPUT, Env:MOCK_RC -ErrorAction SilentlyContinue
+}
+Write-Host 'All PowerShell main regressions passed.'

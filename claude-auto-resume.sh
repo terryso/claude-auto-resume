@@ -47,6 +47,7 @@ interrupt_handler() {
 
 # Global flag to prevent double cleanup
 CLEANUP_DONE=false
+CLAUDE_PID=""
 
 
 # Cleanup resources and temporary state
@@ -65,18 +66,6 @@ cleanup_resources() {
         # Force kill if still running
         kill -9 $CLAUDE_PID 2>/dev/null
     fi
-    
-    # Kill any other potential background processes started by this script
-    # Check for any timeout processes that might be lingering
-    pkill -f "timeout.*claude" 2>/dev/null
-    
-    # Kill any background processes from custom commands
-    # This is a placeholder - specific cleanup would depend on the commands being run
-    # Users should ensure their custom commands handle cleanup appropriately
-    
-    # Clean up any temporary files or state
-    # Currently the script doesn't create temp files, but this provides
-    # a placeholder for future enhancements
     
     # Reset variables
     CLAUDE_PID=""
@@ -105,7 +94,12 @@ portable_timeout() {
         # macOS/BSD fallback: run command in background with watchdog
         "$@" &
         local pid=$!
-        ( sleep "$seconds" && kill "$pid" 2>/dev/null ) &
+        (
+            sleep "$seconds" &
+            sleeper=$!
+            trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM INT
+            wait "$sleeper" && kill "$pid" 2>/dev/null
+        ) >/dev/null 2>&1 &
         local watcher=$!
         wait "$pid" 2>/dev/null
         local ret=$?
@@ -161,140 +155,161 @@ execute_custom_command() {
     return $exit_code
 }
 
-# Unified function to parse limit message and return resume timestamp
-parse_limit_message() {
-    local claude_output="$1"
-    local resume_timestamp
-    
-    # Check for old format: Claude AI usage limit reached|<timestamp>
-    if echo "$claude_output" | grep -q "Claude AI usage limit reached|"; then
-        resume_timestamp=$(echo "$claude_output" | awk -F'|' '{print $2}')
-        if ! [[ "$resume_timestamp" =~ ^[0-9]+$ ]] || [ "$resume_timestamp" -le 0 ]; then
-            echo "[ERROR] Failed to extract a valid resume timestamp from Claude output."
-            echo "[HINT] Expected format: 'Claude AI usage limit reached|<timestamp>'"
-            echo "[SUGGESTION] Check if Claude CLI output format has changed."
-            echo "[DEBUG] Raw output: $claude_output"
-            echo "[DEBUG] Extracted timestamp: '$resume_timestamp'"
-            exit 2
-        fi
-        echo "$resume_timestamp"
-        return
-    fi
-
-    # Check for new formats:
-    # - X-hour limit reached ∙ resets Xam/pm or X:XXam/pm
-    # - You've hit your limit · resets 2am (Europe/Paris)
-    # - You've hit your session limit · resets 4:20am (Europe/Warsaw)
-    if echo "$claude_output" | grep -q -E "(limit reached|hit your (session )?limit).*resets"; then
-        local reset_time reset_hour reset_minute reset_period reset_hour_24
-        local now_timestamp today_reset output_tz=""
-
-        # Extract the reset time (e.g., "3am", "12:30am")
-        reset_time=$(echo "$claude_output" | grep -o "resets [0-9]*:*[0-9]*[ap]m" | awk '{print $2}')
-        if [ -z "$reset_time" ]; then
-            echo "[ERROR] Failed to extract reset time from new Claude output format."
-            echo "[HINT] Expected format: 'X-hour limit reached ∙ resets Xam/pm' or 'You've hit your (session )?limit · resets X:XXam/pm (TZ)'"
-            echo "[SUGGESTION] Check if Claude CLI output format has changed."
-            echo "[DEBUG] Raw output: $claude_output"
-            exit 2
-        fi
-
-        # Extract timezone if present, e.g., "(Europe/Paris)" -> "Europe/Paris"
-        output_tz=$(echo "$claude_output" | grep -o "resets [0-9]*:*[0-9]*[ap]m ([^)]*)" | grep -o '([^)]*)' | tr -d '()')
-
-        # Convert reset time to timestamp
-        # Extract hour, minute (if present), and am/pm
-        reset_period=$(echo "$reset_time" | grep -o '[ap]m')
-
-        # Check if time includes minutes (e.g., "12:30am")
-        if echo "$reset_time" | grep -q ":"; then
-            reset_hour=$(echo "$reset_time" | cut -d: -f1)
-            reset_minute=$(echo "$reset_time" | sed 's/[ap]m//' | cut -d: -f2)
-        else
-            # Only hour specified (e.g., "3am")
-            reset_hour=$(echo "$reset_time" | sed 's/[ap]m//')
-            reset_minute=0
-        fi
-
-        # Convert to 24-hour format
-        if [ "$reset_period" = "am" ]; then
-            if [ "$reset_hour" = "12" ]; then
-                reset_hour_24=0
-            else
-                reset_hour_24=$reset_hour
-            fi
-        else
-            if [ "$reset_hour" = "12" ]; then
-                reset_hour_24=12
-            else
-                reset_hour_24=$((reset_hour + 12))
-            fi
-        fi
-
-        # Get current time and calculate next reset time
-        now_timestamp=$(date +%s)
-
-        # Get today's reset time (in the correct timezone if specified)
-        if date --version >/dev/null 2>&1; then
-            # GNU date (Linux)
-            if [ -n "$output_tz" ]; then
-                today_reset=$(TZ="$output_tz" date -d "today ${reset_hour_24}:${reset_minute}:00" +%s)
-            else
-                today_reset=$(date -d "today ${reset_hour_24}:${reset_minute}:00" +%s)
-            fi
-        else
-            # BSD date (macOS)
-            if [ -n "$output_tz" ]; then
-                today_reset=$(TZ="$output_tz" date -j -f "%Y-%m-%d %H:%M:%S" "$(TZ="$output_tz" date +%Y-%m-%d) ${reset_hour_24}:${reset_minute}:00" +%s)
-            else
-                today_reset=$(date -j -f "%Y-%m-%d %H:%M:%S" "$(date +%Y-%m-%d) ${reset_hour_24}:${reset_minute}:00" +%s)
-            fi
-        fi
-
-        # If reset time has passed today, use tomorrow's reset time
-        if [ $now_timestamp -gt $today_reset ]; then
-            if date --version >/dev/null 2>&1; then
-                # GNU date (Linux)
-                if [ -n "$output_tz" ]; then
-                    resume_timestamp=$(TZ="$output_tz" date -d "tomorrow ${reset_hour_24}:${reset_minute}:00" +%s)
-                else
-                    resume_timestamp=$(date -d "tomorrow ${reset_hour_24}:${reset_minute}:00" +%s)
-                fi
-            else
-                # BSD date (macOS)
-                if [ -n "$output_tz" ]; then
-                    local tomorrow=$(TZ="$output_tz" date -j -v+1d +%Y-%m-%d)
-                    resume_timestamp=$(TZ="$output_tz" date -j -f "%Y-%m-%d %H:%M:%S" "${tomorrow} ${reset_hour_24}:${reset_minute}:00" +%s)
-                else
-                    local tomorrow=$(date -j -v+1d +%Y-%m-%d)
-                    resume_timestamp=$(date -j -f "%Y-%m-%d %H:%M:%S" "${tomorrow} ${reset_hour_24}:${reset_minute}:00" +%s)
-                fi
-            fi
-        else
-            resume_timestamp=$today_reset
-        fi
-
-        echo "$resume_timestamp"
-        return
-    fi
-
-    # If no recognized format found
-    echo "[ERROR] Unrecognized Claude usage limit message format."
-    echo "[HINT] Expected formats:"
-    echo "  - 'Claude AI usage limit reached|<timestamp>'"
-    echo "  - 'X-hour limit reached ∙ resets Xam/pm' or 'X:XXam/pm'"
-    echo "  - 'You've hit your limit · resets Xam/pm (Timezone)'"
-    echo "  - 'You've hit your session limit · resets Xam/pm (Timezone)'"
-    echo "[SUGGESTION] Check if Claude CLI output format has changed."
-    echo "[DEBUG] Raw output: $claude_output"
-    exit 2
+# Read NDJSON without matching arbitrary tool output, prompts or metadata.
+# Only an exhausted five-hour window should trigger automatic execution.
+decode_usage_check() {
+    jq -Rrs --argjson now "$1" '
+        def epoch: type == "number" and . == floor and . >= $now and . <= ($now + 18000);
+        def error_text:
+            if .is_error == true or (.subtype != null and .subtype != "success")
+            then [.result, .errors[]?] | map(select(type == "string")) | join("\n")
+            else "" end;
+        [split("\n")[] | select(length > 0) |
+            if test("^\\s*[\\[{]") then (try fromjson catch empty) | objects
+            else {plain: .} end] as $rows |
+        ([$rows[] | select(.type == "result")] | last) as $result |
+        ([$rows[] | select(.type == "rate_limit_event") | .rate_limit_info | objects] | last) as $info |
+        ($info.unifiedWindows.five_hour // {}) as $five |
+        if $result.is_error == false and $result.subtype == "success" then ""
+        elif $info.status == "rejected" and ($info.isUsingOverage != true) and
+            ($info.rateLimitType == "five_hour" or
+             ($info.rateLimitType == null and $five.status == "rejected")) then
+            ([($info | select(.rateLimitType == "five_hour") | .resetsAt),
+              ($five | select(.status == "rejected") | .resetsAt)] | map(select(epoch)) | first) as $ts |
+            if $ts then "Claude AI usage limit reached|\($ts)"
+            else ([$result | error_text] + [$rows[].plain // empty] | join("\n")) end
+        elif $info.status == "rejected" and ($info.isUsingOverage or
+            ($info.rateLimitType // "" | test("^(seven_day|overage)"))) then ""
+        else ([$result | error_text] + [$rows[].plain // empty] | join("\n")) end
+    '
 }
 
+# Prefer one structured probe. Legacy clients rejecting the flags have not
+# submitted a prompt, so only that specific failure permits a plain retry.
+run_usage_check() {
+    local raw
+    if command -v jq >/dev/null 2>&1; then
+        raw=$(portable_timeout 300 claude -p check --output-format stream-json --verbose 2>&1)
+        RET_CODE=$?
+        if [ "$RET_CODE" -eq 0 ] || [ "$RET_CODE" -eq 124 ] ||
+           ! printf '%s\n' "$raw" | grep -Eiq "^(error: )?(unknown|unsupported|invalid) (option|argument|value).*(--output-format|stream-json|--verbose)"; then
+            CLAUDE_OUTPUT=$(printf '%s\n' "$raw" | decode_usage_check "$(date +%s)") || return 2
+            if [ -n "$raw" ] && [ -z "$CLAUDE_OUTPUT" ]; then
+                CLAUDE_OUTPUT="No actionable five-hour limit in CLI events."
+            fi
+            return 0
+        fi
+    fi
+    CLAUDE_OUTPUT=$(portable_timeout 300 claude -p check 2>&1)
+    RET_CODE=$?
+    return 0
+}
+
+# Return only the first recognized line, ignoring unrelated CLI diagnostics.
 detect_limit_message() {
-    local claude_output="$1"
-
-    echo "$claude_output" | grep -E "(Claude AI usage limit reached|limit reached.*resets|hit your (session )?limit.*resets)"
+    local matches
+    matches=$(printf '%s\n' "$1" | grep -iE '(Claude AI usage limit reached\||([0-9]+-hour|usage) limit reached.*resets|hit your ((session|5-hour) )?limit.*resets)') || return 1
+    printf '%s\n' "${matches%%$'\n'*}"
 }
+
+# Convert a local wall-clock time to epoch seconds in the selected TZ.
+reset_date_timestamp() {
+    local day="$1" clock="$2" timestamp actual
+    if date --version >/dev/null 2>&1; then
+        timestamp=$(date -d "$day $clock" +%s) || return 2
+        actual=$(date -d "@$timestamp" '+%Y-%m-%d %H:%M:%S') || return 2
+    else
+        timestamp=$(date -j -f '%Y-%m-%d %H:%M:%S' "$day $clock" +%s) || return 2
+        actual=$(date -r "$timestamp" '+%Y-%m-%d %H:%M:%S') || return 2
+    fi
+    # Reject normalized or nonexistent wall-clock times (e.g. DST spring gap).
+    [[ "$actual" = "$day $clock" ]] || return 2
+    printf '%s\n' "$timestamp"
+}
+
+parse_limit_message() (
+    # Limit-message keywords are case-insensitive; keep shell options local.
+    shopt -s nocasematch
+    local message now_timestamp reset_hour reset_minute reset_period output_tz
+    local today tomorrow clock resume_timestamp
+    local old_pattern='Claude AI usage limit reached\|([0-9]+)([[:space:]]|$)'
+    local time_pattern='resets[[:space:]]+([0-9]{1,2})(:([0-9]{2}))?[[:space:]]*([aApP][mM])([[:space:]]*\(([^()]*)\))?([[:space:].,]|$)'
+
+    message=$(detect_limit_message "$1") || message=""
+    if [ -z "$message" ]; then
+        echo "[ERROR] Unrecognized Claude usage limit message." >&2
+        return 2
+    fi
+    if [[ "$message" == *"Claude AI usage limit reached|"* ]]; then
+        if [[ "$message" =~ $old_pattern ]]; then
+            resume_timestamp="${BASH_REMATCH[1]}"
+            # A normal Unix epoch fits in Bash arithmetic, without octal prefixes.
+            if [[ "$resume_timestamp" =~ ^[1-9][0-9]{0,11}$ ]]; then
+                printf '%s\n' "$resume_timestamp"
+                return 0
+            fi
+        fi
+        echo "[ERROR] Invalid legacy usage-limit timestamp: $message" >&2
+        return 2
+    fi
+
+    if ! [[ "$message" =~ $time_pattern ]]; then
+        echo "[ERROR] Invalid reset time: $message" >&2
+        return 2
+    fi
+    reset_hour=$((10#${BASH_REMATCH[1]}))
+    reset_minute=$((10#${BASH_REMATCH[3]:-0}))
+    reset_period="${BASH_REMATCH[4]}"
+    output_tz="${BASH_REMATCH[6]:-}"
+    if [ "$reset_hour" -lt 1 ] || [ "$reset_hour" -gt 12 ] || [ "$reset_minute" -gt 59 ]; then
+        echo "[ERROR] Reset time outside 12-hour clock range: $message" >&2
+        return 2
+    fi
+    reset_hour=$((reset_hour % 12))
+    case "$reset_period" in [pP][mM]) reset_hour=$((reset_hour + 12));; esac
+    printf -v clock '%02d:%02d:00' "$reset_hour" "$reset_minute"
+
+    if [ -n "$output_tz" ]; then
+        # Some trimmed tzdata distributions omit the legacy IANA alias.
+        case "$output_tz" in Asia/Calcutta) output_tz=Asia/Kolkata;; esac
+        # Do not let libc silently interpret an unknown IANA zone as UTC.
+        if [[ "$output_tz" == /* || "$output_tz" == *..* ]] ||
+           [ ! -f "${TZDIR:-/usr/share/zoneinfo}/$output_tz" ]; then
+            echo "[ERROR] Unknown reset timezone (or missing tzdata): $output_tz" >&2
+            return 2
+        fi
+        local TZ="$output_tz"
+        export TZ
+    elif [[ "$message" == *"("* ]]; then
+        echo "[ERROR] Invalid reset timezone: $message" >&2
+        return 2
+    fi
+
+    # The optional reference epoch makes tests deterministic. Calendar dates
+    # must be derived in the message TZ, never from the host's date.
+    now_timestamp=${2:-$(date +%s)}
+    if date --version >/dev/null 2>&1; then
+        today=$(date -d "@$now_timestamp" +%Y-%m-%d) || return 2
+    else
+        today=$(date -r "$now_timestamp" +%Y-%m-%d) || return 2
+    fi
+    resume_timestamp=$(reset_date_timestamp "$today" "$clock") || {
+        echo "[ERROR] Cannot convert reset time: $today $clock" >&2
+        return 2
+    }
+    if [ "$now_timestamp" -gt "$resume_timestamp" ]; then
+        if date --version >/dev/null 2>&1; then
+            tomorrow=$(date -d "$today +1 day" +%Y-%m-%d) || return 2
+        else
+            tomorrow=$(date -r "$now_timestamp" -v+1d +%Y-%m-%d) || return 2
+        fi
+        resume_timestamp=$(reset_date_timestamp "$tomorrow" "$clock") || {
+            echo "[ERROR] Cannot convert reset time: $tomorrow $clock" >&2
+            return 2
+        }
+    fi
+    printf '%s\n' "$resume_timestamp"
+)
 
 # Function to check network connectivity
 check_network_connectivity() {
@@ -541,36 +556,22 @@ if ! check_network_connectivity; then
 fi
 echo "Network connectivity confirmed."
 
-# 1. Run the claude CLI command with timeout protection (unless in execute mode)
-if [ "$EXECUTE_MODE" = true ]; then
-    echo "Execute mode detected. Checking for usage limits..."
-    echo "[INFO] This check may take 1-2 minutes depending on network conditions..."
-    # In execute mode, we still need to check Claude usage limits
-    # but skip if Claude CLI is not available
-    if command -v claude &> /dev/null; then
-        CLAUDE_PID=""
-        CLAUDE_OUTPUT=$(portable_timeout 300 claude -p 'check' 2>&1)
-        RET_CODE=$?
-        CLAUDE_PID=""
-    else
-        echo "[WARNING] Claude CLI not found. Skipping usage limit check in execute mode."
-        CLAUDE_OUTPUT=""
-        RET_CODE=0
-    fi
+# Probe only once unless the CLI rejects stream-json flags.
+if [ "$EXECUTE_MODE" = true ] && ! command -v claude >/dev/null 2>&1; then
+    echo "[WARNING] Claude CLI not found. Skipping usage limit check in execute mode."
+    CLAUDE_OUTPUT=""
+    RET_CODE=0
 else
     echo "Executing Claude CLI command..."
     echo "[INFO] This check may take 1-2 minutes depending on network conditions..."
-    CLAUDE_PID=""
-    CLAUDE_OUTPUT=$(portable_timeout 300 claude -p 'check' 2>&1)
-    RET_CODE=$?
-    CLAUDE_PID=""
+    run_usage_check || { echo "[ERROR] Could not read usage events." >&2; exit 2; }
 fi
 
 # Check for timeout scenario (exit code 124 from timeout command)
 if [ $RET_CODE -eq 124 ]; then
     if [ "$EXECUTE_MODE" = true ]; then
         echo "[WARNING] Claude CLI operation timed out after 300 seconds in execute mode."
-        echo "[HINT] Will proceed with custom command execution without usage limit detection."
+        exit 3
     else
         echo "[ERROR] Claude CLI operation timed out after 300 seconds."
         echo "[HINT] This may indicate network issues or Claude service problems."
@@ -589,12 +590,13 @@ if [ -z "$CLAUDE_OUTPUT" ] && [ $RET_CODE -eq 0 ] && [ "$EXECUTE_MODE" = false ]
     exit 5
 fi
 
-# 2. Check if usage limit is reached (support both old and new formats)
+# Classify before treating exit code 1 as a generic CLI failure.
 # Old format: Claude AI usage limit reached|<timestamp>
 # New format: 5-hour limit reached ∙ resets 3am
 # Newest formats: You've hit your limit · resets 2am (Europe/Paris)
 #                 You've hit your session limit · resets 4:20am (Europe/Warsaw)
-LIMIT_MSG=$(detect_limit_message "$CLAUDE_OUTPUT")
+#                 You've hit your 5-hour limit · resets 12:10pm (America/Denver)
+LIMIT_MSG=$(detect_limit_message "$CLAUDE_OUTPUT") || LIMIT_MSG=""
 
 # Test mode: simulate usage limit
 if [ "$TEST_MODE" = true ]; then
@@ -633,7 +635,11 @@ if [ -n "$LIMIT_MSG" ]; then
     WAIT_SECONDS=$TEST_WAIT_SECONDS
   else
     # Normal mode: extract timestamp from Claude output using unified parser
-    RESUME_TIMESTAMP=$(parse_limit_message "$CLAUDE_OUTPUT")
+    if ! RESUME_TIMESTAMP=$(parse_limit_message "$LIMIT_MSG") ||
+       ! [[ "$RESUME_TIMESTAMP" =~ ^[0-9]+$ ]]; then
+      echo "[ERROR] Unable to determine a valid reset time. Not resuming." >&2
+      exit 2
+    fi
     NOW_TIMESTAMP=$(date +%s)
     WAIT_SECONDS=$((RESUME_TIMESTAMP - NOW_TIMESTAMP))
   fi
@@ -728,13 +734,13 @@ if [ -n "$LIMIT_MSG" ]; then
 fi
 
 # 3. If not usage limit, but CLI failed, show error
-if [ $RET_CODE -ne 0 ] && [ "$EXECUTE_MODE" = false ]; then
+if [ $RET_CODE -ne 0 ]; then
   echo "[ERROR] Claude CLI execution failed."
   echo "[HINT] This may indicate authentication, network, or service issues."
   echo "[SUGGESTION] Check your Claude CLI authentication and try again."
   echo "[DEBUG] Exit code: $RET_CODE"
   echo "[DEBUG] Command executed: claude -p 'check'"
-  echo "[DEBUG] Output: $CLAUDE_OUTPUT"
+  echo "[DEBUG] No supported reset time found in the CLI response."
   exit 1
 fi
 

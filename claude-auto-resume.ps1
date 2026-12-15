@@ -36,11 +36,6 @@ function On-CtrlC {
   exit 130
 }
 
-# Trap Ctrl+C
-$null = Register-EngineEvent -SourceIdentifier Console_CancelKeyPress -Action {
-  On-CtrlC
-}
-
 function Show-Help {
 @"
 Usage: claude-auto-resume [OPTIONS] [PROMPT]
@@ -112,9 +107,19 @@ function Invoke-ProcessWithTimeout {
 
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $FilePath
-  $psi.Arguments = ($Arguments -join ' ')
+  if ($null -ne $psi.ArgumentList) {
+    foreach ($item in $Arguments) { $psi.ArgumentList.Add($item) }
+  } else {
+    # Windows PowerShell 5.1 lacks ArgumentList. Escape backslashes before
+    # embedded quotes and double trailing backslashes inside quoted arguments.
+    $psi.Arguments = (($Arguments | ForEach-Object {
+      '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' ')
+  }
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
 
@@ -123,18 +128,19 @@ function Invoke-ProcessWithTimeout {
   $null = $p.Start()
   $script:CLAUDE_PROCESS = $p
 
+  # Drain both pipes while the process runs. Verbose NDJSON can fill a pipe.
+  $stdout = $p.StandardOutput.ReadToEndAsync()
+  $stderr = $p.StandardError.ReadToEndAsync()
   if ($TimeoutSeconds -le 0) {
     $p.WaitForExit()
-  } else {
-    if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
-      try { $p.Kill() } catch {}
-      return @{ ExitCode = 124; Output = ($p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()) }
-    }
+  } elseif (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+    try { $p.Kill() } catch {}
+    return @{ ExitCode = 124; Output = '' }
   }
-
-  $out = $p.StandardOutput.ReadToEnd()
-  $err = $p.StandardError.ReadToEnd()
-  return @{ ExitCode = $p.ExitCode; Output = ($out + $err) }
+  $outputText = $stdout.GetAwaiter().GetResult()
+  $errorText = $stderr.GetAwaiter().GetResult()
+  if ($errorText) { $outputText += "`n" + $errorText }
+  return @{ ExitCode = $p.ExitCode; Output = $outputText }
 }
 
 function Execute-CustomCommand {
@@ -172,64 +178,149 @@ function Execute-CustomCommand {
   return $exitCode
 }
 
+# Inspect only the latest rate event, terminal error and non-JSON diagnostics.
+function ConvertFrom-UsageCheck {
+  param([string]$Raw, [long]$Now)
+  $info = $null
+  $result = $null
+  $plain = @()
+  foreach ($line in ($Raw -split '\r?\n')) {
+    if ($line -notmatch '^\s*[\[{]') { $plain += $line; continue }
+    try { $event = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+    catch { continue }
+    if ($event.type -eq 'rate_limit_event') { $info = $event.rate_limit_info }
+    if ($event.type -eq 'result') { $result = $event }
+  }
+  if ($result.is_error -eq $false -and $result.subtype -eq 'success') { return '' }
+  if ($info.status -eq 'rejected') {
+    if ($info.isUsingOverage -eq $true -or $info.rateLimitType -match '^(seven_day|overage)') { return '' }
+    $five = $info.unifiedWindows.five_hour
+    $candidates = @()
+    if ($info.rateLimitType -eq 'five_hour') { $candidates += $info.resetsAt }
+    if ((!$info.rateLimitType -or $info.rateLimitType -eq 'five_hour') -and $five.status -eq 'rejected') {
+      $candidates += $five.resetsAt
+    }
+    foreach ($ts in $candidates) {
+      if (($ts -is [int] -or $ts -is [long]) -and $ts -ge $Now -and $ts -le ($Now + 18000)) {
+        return "Claude AI usage limit reached|$ts"
+      }
+    }
+  }
+  if ($result.is_error -eq $true -or ($result.subtype -and $result.subtype -ne 'success')) {
+    $plain = @($result.result) + @($result.errors) + $plain
+  }
+  return (($plain | Where-Object { $_ -is [string] }) -join "`n")
+}
+
+function Invoke-UsageCheck {
+  $res = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check','--output-format','stream-json','--verbose') -TimeoutSeconds 300
+  if ($res.ExitCode -ne 0 -and $res.ExitCode -ne 124 -and
+      $res.Output -match '(?im)^(error: )?(unknown|unsupported|invalid) (option|argument|value).*(--output-format|stream-json|--verbose)') {
+    return Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check') -TimeoutSeconds 300
+  }
+  if ($res.Output) {
+    $res.Output = ConvertFrom-UsageCheck -Raw $res.Output -Now (Get-CurrentEpoch)
+    if (-not $res.Output) { $res.Output = 'No actionable five-hour limit in CLI events.' }
+  }
+  return $res
+}
+
+function Get-LimitMessage {
+  param([string]$ClaudeOutput)
+  $pattern = '(?i)(Claude AI usage limit reached\||([0-9]+-hour|usage) limit reached.*resets|hit your ((session|5-hour) )?limit.*resets)'
+  foreach ($line in ($ClaudeOutput -split '\r?\n')) {
+    if ($line -match $pattern) { return $line }
+  }
+  return ''
+}
+
 function Extract-OldFormatTimestamp {
   param([string]$ClaudeOutput)
-  $parts = $ClaudeOutput -split '\|'
-  if ($parts.Length -lt 2) {
-    Write-Host "[ERROR] Failed to extract a valid resume timestamp from Claude output."
-    Write-Host "[HINT] Expected format: 'Claude AI usage limit reached|<timestamp>'"
-    Write-Host "[SUGGESTION] Check if Claude CLI output format has changed."
-    Write-Host "[DEBUG] Raw output: $ClaudeOutput"
-    exit 2
+  $m = [regex]::Match($ClaudeOutput, 'Claude AI usage limit reached\|([1-9][0-9]{0,11})(?:\s|$)', 'IgnoreCase')
+  if (-not $m.Success) { throw "Invalid legacy usage-limit timestamp: $ClaudeOutput" }
+  return [int64]$m.Groups[1].Value
+}
+
+function Resolve-ResetTimeZone {
+  param([string]$Id)
+  if ([string]::IsNullOrWhiteSpace($Id)) { return [TimeZoneInfo]::Local }
+
+  # Resolve aliases before native IANA lookup. .NET 6+ can also resolve
+  # IANA IDs on Windows when ICU is available.
+  if ($Id -eq 'Asia/Calcutta') { $Id = 'Asia/Kolkata' }
+  try { return [TimeZoneInfo]::FindSystemTimeZoneById($Id) }
+  catch [System.TimeZoneNotFoundException] {}
+  catch [System.InvalidTimeZoneException] {}
+
+  # Windows PowerShell 5.1 (.NET Framework) understands Windows IDs only.
+  # Explicit fallback for the zones reported in #26/#27 and common zones.
+  # Never silently substitute the machine's timezone for unsupported IDs.
+  $windowsZones = @{
+    'America/New_York' = 'Eastern Standard Time'
+    'America/Chicago' = 'Central Standard Time'
+    'America/Denver' = 'Mountain Standard Time'
+    'America/Los_Angeles' = 'Pacific Standard Time'
+    'Asia/Kolkata' = 'India Standard Time'
+    'Asia/Shanghai' = 'China Standard Time'
+    'Asia/Tokyo' = 'Tokyo Standard Time'
+    'Europe/Warsaw' = 'Central European Standard Time'
+    'Europe/Paris' = 'Romance Standard Time'
+    'Europe/Rome' = 'W. Europe Standard Time'
+    'Pacific/Auckland' = 'New Zealand Standard Time'
+    'Europe/London' = 'GMT Standard Time'
+    'UTC' = 'UTC'
+    'Etc/UTC' = 'UTC'
   }
-  $ts = $parts[1].Trim()
-  if (-not ($ts -match '^[0-9]+$') -or [int64]$ts -le 0) {
-    Write-Host "[ERROR] Failed to extract a valid resume timestamp from Claude output."
-    Write-Host "[HINT] Expected format: 'Claude AI usage limit reached|<timestamp>'"
-    Write-Host "[SUGGESTION] Check if Claude CLI output format has changed."
-    Write-Host "[DEBUG] Raw output: $ClaudeOutput"
-    Write-Host "[DEBUG] Extracted timestamp: '$ts'"
-    exit 2
+  if ($windowsZones.ContainsKey($Id)) {
+    try { return [TimeZoneInfo]::FindSystemTimeZoneById($windowsZones[$Id]) }
+    catch [System.TimeZoneNotFoundException] {}
+    catch [System.InvalidTimeZoneException] {}
   }
-  return [int64]$ts
+  throw "Unsupported reset timezone: $Id. Use PowerShell 7 with ICU/tzdata or update the timezone mapping."
 }
 
 function Extract-NewFormatTimestamp {
-  param([string]$ClaudeOutput)
+  param(
+    [string]$ClaudeOutput,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+  )
 
-  $m = [regex]::Match($ClaudeOutput, 'resets\s+(\d{1,2})(?::(\d{2}))?(am|pm)', 'IgnoreCase')
-  if (-not $m.Success) {
-    Write-Host "[ERROR] Failed to extract reset time from new Claude output format."
-    Write-Host "[HINT] Expected format: 'X-hour limit reached - resets Xam/pm' or 'You've hit your (session )?limit · resets X:XXam/pm (Zone)'"
-    Write-Host "[SUGGESTION] Check if Claude CLI output format has changed."
-    Write-Host "[DEBUG] Raw output: $ClaudeOutput"
-    exit 2
-  }
+  $m = [regex]::Match($ClaudeOutput, 'resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^()]*)\))?(?:\s|[.,]|$)', 'IgnoreCase')
+  if (-not $m.Success) { throw "Invalid reset time: $ClaudeOutput" }
 
   $hour = [int]$m.Groups[1].Value
   $minute = 0
-  if ($m.Groups[2].Success) {
-    $minute = [int]$m.Groups[2].Value
+  if ($m.Groups[2].Success) { $minute = [int]$m.Groups[2].Value }
+  if ($hour -lt 1 -or $hour -gt 12 -or $minute -gt 59) {
+    throw "Reset time outside 12-hour clock range: $ClaudeOutput"
   }
-  $period = $m.Groups[3].Value.ToLowerInvariant()
+  $hour = $hour % 12
+  if ($m.Groups[3].Value -ieq 'pm') { $hour += 12 }
 
-  if ($period -eq 'am') {
-    if ($hour -eq 12) { $hour = 0 }
-  } else {
-    if ($hour -ne 12) { $hour += 12 }
+  $zoneId = $m.Groups[4].Value
+  if ($ClaudeOutput.Contains('(') -and [string]::IsNullOrWhiteSpace($zoneId)) {
+    throw "Invalid reset timezone: $ClaudeOutput"
   }
-
-  $now = Get-Date
-  $todayReset = $now.Date.AddHours($hour).AddMinutes($minute)
-  if ($now -gt $todayReset) {
-    $resume = $todayReset.AddDays(1)
-  } else {
-    $resume = $todayReset
+  $zone = Resolve-ResetTimeZone -Id $zoneId
+  $localNow = [TimeZoneInfo]::ConvertTime($Now, $zone)
+  $wall = [DateTime]::SpecifyKind($localNow.Date.AddHours($hour).AddMinutes($minute), [DateTimeKind]::Unspecified)
+  # Convert wall clock to a UTC instant, respecting the zone's DST rules.
+  if ($zone.IsInvalidTime($wall)) { throw "Nonexistent reset time in $($zone.Id): $wall" }
+  $utc = [TimeZoneInfo]::ConvertTimeToUtc($wall, $zone)
+  if ($utc -lt $Now.UtcDateTime) {
+    $wall = $wall.AddDays(1)
+    if ($zone.IsInvalidTime($wall)) { throw "Nonexistent reset time in $($zone.Id): $wall" }
+    $utc = [TimeZoneInfo]::ConvertTimeToUtc($wall, $zone)
   }
-
-  return [int64]([DateTimeOffset]$resume).ToUnixTimeSeconds()
+  return ([DateTimeOffset]$utc).ToUnixTimeSeconds()
 }
 
+function Get-CurrentEpoch {
+  return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+}
+
+# Keep the production decision path callable for offline integration tests.
+function Invoke-Main {
 try {
   # Parse args
   $CUSTOM_PROMPT = $DEFAULT_PROMPT
@@ -364,7 +455,7 @@ try {
     Write-Host "Execute mode detected. Checking for usage limits..."
     Write-Host "[INFO] This check may take 1-2 minutes depending on network conditions..."
     if (Get-Command claude -ErrorAction SilentlyContinue) {
-      $res = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check') -TimeoutSeconds 300
+      $res = Invoke-UsageCheck
       $RET_CODE = $res.ExitCode
       $CLAUDE_OUTPUT = $res.Output
     } else {
@@ -375,7 +466,7 @@ try {
   } else {
     Write-Host "Executing Claude CLI command..."
     Write-Host "[INFO] This check may take 1-2 minutes depending on network conditions..."
-    $res = Invoke-ProcessWithTimeout -FilePath 'claude' -Arguments @('-p','check') -TimeoutSeconds 300
+    $res = Invoke-UsageCheck
     $RET_CODE = $res.ExitCode
     $CLAUDE_OUTPUT = $res.Output
   }
@@ -383,7 +474,7 @@ try {
   if ($RET_CODE -eq 124) {
     if ($EXECUTE_MODE) {
       Write-Host "[WARNING] Claude CLI operation timed out after 300 seconds in execute mode."
-      Write-Host "[HINT] Will proceed with custom command execution without usage limit detection."
+      exit 3
     } else {
       Write-Host "[ERROR] Claude CLI operation timed out after 300 seconds."
       Write-Host "[HINT] This may indicate network issues or Claude service problems."
@@ -401,11 +492,7 @@ try {
     exit 5
   }
 
-  $LIMIT_MSG = ''
-  $limitPattern = '(?i)(Claude AI usage limit reached\||limit reached.*resets|hit your (session )?limit.*resets)'
-  if ($CLAUDE_OUTPUT -match $limitPattern) {
-    $LIMIT_MSG = $CLAUDE_OUTPUT
-  }
+  $LIMIT_MSG = Get-LimitMessage -ClaudeOutput $CLAUDE_OUTPUT
 
   if ($TEST_MODE) {
     Write-Host "[TEST MODE] Simulating usage limit with ${TEST_WAIT_SECONDS} seconds wait time..."
@@ -414,16 +501,22 @@ try {
 
   if ($LIMIT_MSG) {
     if ($TEST_MODE) {
-      $nowTs = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      $nowTs = (Get-CurrentEpoch)
       $resumeTs = $nowTs + $TEST_WAIT_SECONDS
       $waitSeconds = $TEST_WAIT_SECONDS
     } else {
-      if ($CLAUDE_OUTPUT -match 'Claude AI usage limit reached\|') {
-        $resumeTs = Extract-OldFormatTimestamp -ClaudeOutput $CLAUDE_OUTPUT
-      } else {
-        $resumeTs = Extract-NewFormatTimestamp -ClaudeOutput $CLAUDE_OUTPUT
+      try {
+        if ($LIMIT_MSG -match 'Claude AI usage limit reached\|') {
+          $resumeTs = Extract-OldFormatTimestamp -ClaudeOutput $LIMIT_MSG
+        } else {
+          $resumeTs = Extract-NewFormatTimestamp -ClaudeOutput $LIMIT_MSG -Now ([DateTimeOffset]::FromUnixTimeSeconds((Get-CurrentEpoch)))
+        }
+      } catch {
+        Write-Host "[ERROR] Unable to determine a valid reset time. Not resuming."
+        Write-Host "[DEBUG] $($_.Exception.Message)"
+        exit 2
       }
-      $nowTs = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      $nowTs = (Get-CurrentEpoch)
       $waitSeconds = [int]($resumeTs - $nowTs)
     }
 
@@ -433,12 +526,12 @@ try {
       $resumeTime = [DateTimeOffset]::FromUnixTimeSeconds($resumeTs).LocalDateTime
       Write-Host ("Claude usage limit detected. Waiting until {0:yyyy-MM-dd HH:mm:ss}..." -f $resumeTime)
       while ($waitSeconds -gt 0) {
-        $h = [int]($waitSeconds / 3600)
-        $m = [int](($waitSeconds % 3600) / 60)
+        $h = [Math]::Floor($waitSeconds / 3600)
+        $m = [Math]::Floor(($waitSeconds % 3600) / 60)
         $s = [int]($waitSeconds % 60)
         Write-Host -NoNewline ("`rResuming in {0:00}:{1:00}:{2:00}..." -f $h, $m, $s)
         Start-Sleep -Seconds 1
-        $nowTs = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+        $nowTs = (Get-CurrentEpoch)
         $waitSeconds = [int]($resumeTs - $nowTs)
       }
       Write-Host "`rResume time has arrived. Retrying now.           "
@@ -492,13 +585,13 @@ try {
     exit 0
   }
 
-  if ($RET_CODE -ne 0 -and -not $EXECUTE_MODE) {
+  if ($RET_CODE -ne 0) {
     Write-Host "[ERROR] Claude CLI execution failed."
     Write-Host "[HINT] This may indicate authentication, network, or service issues."
     Write-Host "[SUGGESTION] Check your Claude CLI authentication and try again."
     Write-Host "[DEBUG] Exit code: $RET_CODE"
     Write-Host "[DEBUG] Command executed: claude -p 'check'"
-    Write-Host "[DEBUG] Output: $CLAUDE_OUTPUT"
+    Write-Host "[DEBUG] No supported reset time found in the CLI response."
     exit 1
   }
 
@@ -515,3 +608,14 @@ try {
 finally {
   Cleanup-Resources
 }
+}
+
+# Dot-sourcing exposes only functions to tests, without CLI or event side effects.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+# Trap Ctrl+C
+$null = Register-EngineEvent -SourceIdentifier Console_CancelKeyPress -Action {
+  On-CtrlC
+}
+
+Invoke-Main @args

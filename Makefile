@@ -18,14 +18,16 @@ uninstall:
 
 test:
 	@echo "Testing script syntax..."
-	@bash -n claude-auto-resume.sh
+	@for file in claude-auto-resume.sh test*.sh; do bash -n "$$file" || exit; done
 	@echo "Syntax check passed."
+	@/bin/bash test_unified_parser.sh
+	@/bin/bash test_message_formats.sh
 
 help:
 	@echo "Available targets:"
 	@echo "  install   - Install the script globally to $(BINDIR)"
 	@echo "  uninstall - Remove the script from $(BINDIR)"
-	@echo "  test      - Test script syntax"
+	@echo "  test      - Test script syntax and offline regressions"
 	@echo "  help      - Show this help message"
 	@echo ""
 	@echo "Environment variables:"
